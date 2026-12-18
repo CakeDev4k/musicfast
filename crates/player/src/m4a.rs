@@ -35,11 +35,24 @@ struct Stream {
     data: Vec<u8>,
 }
 
+impl Stream {
+    fn seconds(&self) -> f64 {
+        self.samples.iter().map(|&(_, d)| u64::from(d)).sum::<u64>() as f64 / f64::from(self.rate.max(1))
+    }
+}
+
 /// Lê o MP4 do YouTube (fragmentado ou não) e devolve um `.m4a` comum com as
 /// etiquetas.
 pub fn remux(input: Vec<u8>, tags: &Tags) -> Result<Vec<u8>, String> {
     let stream = demux(input)?;
     Ok(write(&stream, tags))
+}
+
+/// O começo de um arquivo (cortado no meio de um pedaço, tanto faz) como um
+/// `.m4a` inteiro, na mesma linha do tempo de `from_adts`, e os segundos dele.
+pub(crate) fn head(input: Vec<u8>) -> Result<(Vec<u8>, f64), String> {
+    let s = demux(input)?;
+    Ok((write(&s, &Tags::default()), s.seconds()))
 }
 
 fn demux(input: Vec<u8>) -> Result<Stream, String> {
@@ -85,6 +98,51 @@ fn demux(input: Vec<u8>) -> Result<Stream, String> {
         return Err("arquivo sem áudio".into());
     }
     Ok(Stream { rate, channels, config, samples, data })
+}
+
+/// Os pedaços de AAC em ADTS (o HLS do YouTube, `direct`) como um `.m4a`
+/// comum, sem recodificar: de cada quadro sai o cabeçalho ADTS, e o que ele
+/// dizia passa a estar uma vez só, no `esds`.
+pub fn from_adts(parts: &[Vec<u8>]) -> Result<Vec<u8>, String> {
+    const RATES: [u32; 13] = [96_000, 88_200, 64_000, 48_000, 44_100, 32_000, 24_000, 22_050, 16_000, 12_000, 11_025, 8_000, 7_350];
+    let broken = || "pedaço de áudio corrompido".to_owned();
+    let mut s = Stream { rate: 0, channels: 0, config: Vec::new(), samples: Vec::new(), data: Vec::with_capacity(parts.iter().map(Vec::len).sum()) };
+    for part in parts {
+        let mut b = part.as_slice();
+        while !b.is_empty() {
+            // Cada pedaço abre com uma etiqueta ID3 (o relógio do HLS).
+            if b.starts_with(b"ID3") {
+                let size = b.get(6..10).ok_or_else(broken)?.iter().fold(0usize, |n, &x| n << 7 | usize::from(x & 0x7F));
+                b = b.get(10 + size..).ok_or_else(broken)?;
+                continue;
+            }
+            let h = b.get(..7).filter(|h| h[0] == 0xFF && h[1] & 0xF6 == 0xF0).ok_or_else(broken)?;
+            let (object, index) = ((h[2] >> 6) + 1, (h[2] >> 2) & 0xF);
+            let channels = (h[2] & 1) << 2 | h[3] >> 6;
+            let len = usize::from(h[3] & 3) << 11 | usize::from(h[4]) << 3 | usize::from(h[5] >> 5);
+            let header = if h[1] & 1 == 1 { 7 } else { 9 };
+            let rate = *RATES.get(usize::from(index)).ok_or_else(broken)?;
+            // Mais de um bloco por quadro (os 2 últimos bits) ou canais fora
+            // da tabela não vêm do YouTube; recusar é melhor que tocar torto.
+            if h[6] & 3 != 0 || channels == 0 || len <= header {
+                return Err(broken());
+            }
+            let config = vec![object << 3 | index >> 1, index << 7 | channels << 3];
+            if s.config.is_empty() {
+                (s.rate, s.channels, s.config) = (rate, if channels == 7 { 8 } else { channels.into() }, config);
+            } else if s.config != config {
+                return Err("o formato do áudio muda no meio da música".into());
+            }
+            let frame = b.get(header..len).ok_or_else(broken)?;
+            s.samples.push((frame.len() as u32, 1024));
+            s.data.extend_from_slice(frame);
+            b = &b[len..];
+        }
+    }
+    if s.samples.is_empty() {
+        return Err("arquivo sem áudio".into());
+    }
+    Ok(write(&s, &Tags::default()))
 }
 
 /// Amostras por pedaço do `mdat` (~1 s de AAC a 44,1 kHz).
@@ -385,7 +443,7 @@ mod tests {
     fn remux_live() {
         let dir = std::env::var_os("MUSICFAST_BIN").map(std::path::PathBuf::from).unwrap_or_default();
         let y = crate::ytdlp::YtDlp::locate(&dir).expect("nenhum yt-dlp");
-        let r = y.resolve("djV11Xbc914", None).unwrap_or_else(|e| panic!("{}", e.0));
+        let r = y.resolve_with("djV11Xbc914", None).unwrap_or_else(|e| panic!("{}", e.0));
         let Ok(original) = crate::source::fetch(&crate::source::http_client(), &r) else { panic!("download") };
         let original = original.into_vec();
         let tags = Tags { title: "Take On Me".into(), artist: "a-ha".into(), album: "Hunting High and Low".into(), cover: None };
@@ -394,6 +452,33 @@ mod tests {
             std::fs::write(path, &out).unwrap();
         }
         assert_eq!(decoded_frames(out), decoded_frames(original));
+    }
+
+    /// Um quadro ADTS de AAC-LC, 44,1 kHz, estéreo.
+    fn adts(payload: &[u8]) -> Vec<u8> {
+        let len = payload.len() + 7;
+        let mut f = vec![0xFF, 0xF1, 0x50, 0x80 | (len >> 11) as u8, (len >> 3) as u8, ((len & 7) << 5) as u8 | 0x1F, 0xFC];
+        f.extend_from_slice(payload);
+        f
+    }
+
+    #[test]
+    fn adts_parts_become_the_same_frames_in_an_mp4() {
+        let id3 = [b"ID3\x04\0\0\0\0\x01\x02".as_slice(), &[7; 130]].concat();
+        let parts = [[id3.clone(), adts(&[1; 300]), adts(&[2; 40])].concat(), [id3, adts(&[3; 500])].concat()];
+        let s = demux(from_adts(&parts).unwrap()).unwrap();
+        assert_eq!((s.rate, s.channels, s.config), (44_100, 2, vec![0x12, 0x10]));
+        assert_eq!(s.samples, [(300, 1024), (40, 1024), (500, 1024)]);
+        assert_eq!(s.data, [vec![1; 300], vec![2; 40], vec![3; 500]].concat());
+    }
+
+    #[test]
+    fn cut_or_foreign_adts_is_refused() {
+        let whole = adts(&[1; 300]);
+        assert!(from_adts(&[whole[..200].to_vec()]).is_err());
+        assert!(from_adts(&[whole[..5].to_vec()]).is_err());
+        assert!(from_adts(&[b"<html>erro</html>".to_vec()]).is_err());
+        assert!(from_adts(&[]).is_err());
     }
 
     #[test]

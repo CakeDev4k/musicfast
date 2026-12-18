@@ -20,11 +20,15 @@ pub struct Loaded {
     pub token: u64,
     pub decoder: Decoder,
     pub start_at: f64,
+    /// Só o começo da música: no fim dele, espera o `Extend` em silêncio.
+    pub partial: bool,
 }
 
 pub enum RCmd {
     Play(Box<Loaded>),
     Arm(Option<Box<Loaded>>),
+    /// O arquivo inteiro da música que toca só com o começo (o mesmo `token`).
+    Extend(Box<Loaded>),
     Seek(f64),
     Stop,
     /// 1 = som, 0 = silêncio. Pausar desce suave antes de parar o dispositivo.
@@ -95,6 +99,8 @@ struct Playing {
     started_at: f64,
     resampler: Resampler,
     raw: Vec<f32>,
+    /// O começo acabou e o resto não chegou.
+    starved: bool,
 }
 
 impl Playing {
@@ -109,7 +115,17 @@ impl Playing {
             started_at,
             resampler,
             raw: Vec::with_capacity(8192),
+            starved: false,
         }
+    }
+
+    fn go_to(&mut self, secs: f64, out_rate: u32) {
+        self.started_at = self.loaded.decoder.seek(secs);
+        self.frames_out = 0;
+        self.buf.clear();
+        self.pos = 0;
+        self.starved = false;
+        self.resampler = Resampler::new(self.loaded.decoder.rate, out_rate);
     }
 
     /// Enche `buf` com o próximo pacote. `Ok(false)` no fim.
@@ -199,13 +215,22 @@ impl Renderer {
                     self.retire(old);
                 }
             }
+            RCmd::Extend(mut full) => {
+                if let Some(cur) = self.current.as_mut().filter(|c| c.loaded.token == full.token) {
+                    if !cur.loaded.decoder.take_over(&mut full.decoder) {
+                        // Não emenda quadro a quadro: pelo relógio.
+                        let at = cur.started_at + cur.frames_out as f64 / self.rate as f64;
+                        std::mem::swap(&mut cur.loaded.decoder, &mut full.decoder);
+                        cur.go_to(at, self.rate);
+                    }
+                    cur.loaded.partial = false;
+                    cur.starved = false;
+                }
+                self.retire(full);
+            }
             RCmd::Seek(secs) => {
                 if let Some(cur) = self.current.as_mut() {
-                    cur.started_at = cur.loaded.decoder.seek(secs);
-                    cur.frames_out = 0;
-                    cur.buf.clear();
-                    cur.pos = 0;
-                    cur.resampler = Resampler::new(cur.loaded.decoder.rate, self.rate);
+                    cur.go_to(secs, self.rate);
                 }
             }
             RCmd::Stop => {
@@ -234,8 +259,15 @@ impl Renderer {
                 cur.frames_out += 1;
                 return f;
             }
+            if cur.starved {
+                return (0.0, 0.0);
+            }
             match cur.refill() {
                 Ok(true) => continue,
+                Ok(false) if cur.loaded.partial => {
+                    cur.starved = true;
+                    return (0.0, 0.0);
+                }
                 Ok(false) => {
                     let token = cur.loaded.token;
                     let old = self.current.take().expect("atual");

@@ -6,6 +6,9 @@
 //! mesma noite quando o YouTube mudar (decisão do PrimeDrop, memória
 //! youtube-via-ytdlp). O yt-dlp é a fonte única.
 //!
+//! Desde 18/12/2026 ele é a reserva: o pedido sai primeiro direto daqui
+//! (`direct`), e o yt-dlp entra quando ele falha.
+//!
 //! **Medido em 28/10/2026, nesta máquina:** ~1 s só de abrir o yt-dlp (a
 //! versão em pasta, `yt-dlp_win.zip`; o executável de arquivo único levou
 //! 3,9 s para `--version`, porque se descompacta a cada chamada) e ~2,4 s de
@@ -36,6 +39,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::direct::Direct;
 use crate::strategy::{self, Way};
 
 const REPO: &str = "yt-dlp/yt-dlp";
@@ -87,6 +91,9 @@ const RESOLVE_BUDGET: Duration = Duration::from_secs(40);
 /// começa junto e vale o que acertar primeiro: um yt-dlp engasgado (rede,
 /// antivírus olhando o executável) não segura a música.
 const HEDGE_AFTER: Duration = Duration::from_secs(7);
+/// O mesmo para o pedido direto, que normalmente leva 0,2 s.
+const DIRECT_HEDGE_AFTER: Duration = Duration::from_millis(1500);
+const ACCOUNT_PROBE_HEAD_START: Duration = Duration::from_millis(50);
 /// Jeitos rodando ao mesmo tempo, no máximo: cada um é um pedido ao YouTube.
 const MAX_PARALLEL: usize = 2;
 /// O Deno gerenciado é conferido uma vez por mês (o yt-dlp pode passar a
@@ -211,9 +218,32 @@ pub struct Resolved {
     /// O formato que veio (141 é o de 256 kbps do Premium).
     #[serde(default)]
     pub format_id: Option<String>,
+    /// A lista HLS da mesma música, para quando o arquivo é negado (`direct`).
+    #[serde(default)]
+    pub hls: Option<String>,
+    /// O jeito (`Way::key`) que deu o endereço, e quando: um 403 logo depois
+    /// é defeito do jeito, não do tempo (`Resolved::refused`).
+    #[serde(default)]
+    pub way: Option<String>,
+    #[serde(default)]
+    pub resolved_at: u64,
 }
 
+/// Um endereço recusado antes disto não venceu: já nasceu recusado.
+const BORN_REFUSED: u64 = 10 * 60;
+
 impl Resolved {
+    /// O servidor de áudio recusou o endereço (403). Se ele é novo, o jeito
+    /// que o deu fica de lado: antes a resolução contava como acerto, o
+    /// mesmo jeito ia na frente de novo e a música levava o segundo 403.
+    pub fn refused(&self) {
+        let way = self.way.as_deref().and_then(Way::from_key);
+        if let Some(way) = way.filter(|_| now() < self.resolved_at + BORN_REFUSED) {
+            log::info!("{}: o endereço de {} foi recusado", self.video_id, way.key());
+            strategy::failure(way, now());
+        }
+    }
+
     /// Ainda serve? Com folga para tocar a música inteira.
     pub fn fresh(&self, now: u64) -> bool {
         self.expires_at > now + 15 * 60
@@ -238,6 +268,11 @@ fn query_param<'a>(url: &'a str, key: &str) -> Option<&'a str> {
     })
 }
 
+/// Quando um endereço de áudio vence (segundos Unix).
+pub fn expiry(url: &str) -> Option<u64> {
+    query_param(url, "expire")?.parse().ok()
+}
+
 /// O que o `--print` devolve.
 #[derive(Deserialize)]
 struct Printed {
@@ -253,9 +288,7 @@ struct Printed {
 
 pub fn parse_printed(line: &str) -> Result<Resolved, String> {
     let p: Printed = serde_json::from_str(line.trim()).map_err(|e| format!("saída do yt-dlp ilegível: {e}"))?;
-    let expires_at = query_param(&p.url, "expire")
-        .and_then(|e| e.parse().ok())
-        .unwrap_or_else(|| now() + 3600);
+    let expires_at = expiry(&p.url).unwrap_or_else(|| now() + 3600);
     let size = p.filesize.or_else(|| query_param(&p.url, "clen").and_then(|c| c.parse().ok()));
     Ok(Resolved {
         video_id: p.id,
@@ -266,6 +299,9 @@ pub fn parse_printed(line: &str) -> Result<Resolved, String> {
         expires_at,
         available_at: p.available_at,
         format_id: p.format_id,
+        hls: None,
+        way: None,
+        resolved_at: 0,
     })
 }
 
@@ -312,7 +348,7 @@ enum Kind {
     Everyone,
     /// Deste jeito: o próximo pode passar. Conta contra ele na memória.
     Way,
-    /// Pede a conta (restrição de idade): o próximo pode passar, mas não é
+    /// Pede a conta (restrição de idade) ou outro jeito que confirme: o próximo pode passar, mas não é
     /// defeito do jeito.
     NeedsAccount,
 }
@@ -320,7 +356,13 @@ enum Kind {
 fn kind(way: Way, explained: &str) -> Kind {
     if explained.contains("indisponível") {
         // O embutido chama de indisponível o que só não aceita ser embutido.
-        return if way == Way::Embed { Kind::Way } else { Kind::Song };
+        return match way {
+            Way::Embed => Kind::Way,
+            // O pedido direto não vê o que exige conta: o yt-dlp confirma
+            // antes de a música ser dada como perdida.
+            Way::Direct => Kind::NeedsAccount,
+            _ => Kind::Song,
+        };
     }
     if explained.contains("idade") {
         return if way.uses_account() { Kind::Song } else { Kind::NeedsAccount };
@@ -420,86 +462,10 @@ impl YtDlp {
         }
     }
 
-    /// Tenta os jeitos (`strategy::Way`) na ordem aprendida até um acertar.
-    /// Um erro da música ou da rede para na hora (os outros dariam no
-    /// mesmo); um erro do jeito passa ao seguinte. Se o da vez demora mais
-    /// que `HEDGE_AFTER`, o seguinte começa junto. Cada resultado, até de
-    /// quem perdeu a corrida, ensina a ordem da próxima música.
-    pub fn resolve(&self, video_id: &str, account: Option<&Account>) -> Result<Resolved, (String, bool)> {
-        let started = Instant::now();
-        let mut pending: VecDeque<Way> = strategy::current_order(account.is_some(), now()).into();
-        let (tx, rx) = std::sync::mpsc::channel::<(Way, Result<Resolved, (String, bool)>)>();
-        let launch = |way: Way| {
-            let (me, id, account, tx) = (self.clone(), video_id.to_owned(), account.cloned(), tx.clone());
-            let spawned = std::thread::Builder::new().name("resolver".into()).spawn(move || {
-                let t = Instant::now();
-                let result = me.attempt(&id, way, account.as_ref());
-                match &result {
-                    Ok(r) => strategy::success(way, t.elapsed().as_millis() as u64, r.format_id.as_deref() == Some("141"), now()),
-                    Err((error, _)) if kind(way, error) == Kind::Way => strategy::failure(way, now()),
-                    Err(_) => {}
-                }
-                let _ = tx.send((way, result));
-            });
-            if let Err(error) = &spawned {
-                log::warn!("thread do yt-dlp: {error}");
-            }
-            spawned.is_ok()
-        };
-        let mut running = 0;
-        let mut stopped = false;
-        let mut outdated = false;
-        let mut best: Option<(u8, String)> = None;
-        loop {
-            // Começa o próximo se há vaga: sempre que nada roda, e junto com
-            // o da vez quando ele passou do `HEDGE_AFTER`.
-            let may_start = !stopped && running < MAX_PARALLEL && started.elapsed() < RESOLVE_BUDGET;
-            if running == 0 {
-                match pending.pop_front().filter(|_| may_start) {
-                    Some(way) => {
-                        if launch(way) {
-                            running += 1;
-                        }
-                        continue;
-                    }
-                    None => break,
-                }
-            }
-            let wait = if may_start && !pending.is_empty() { HEDGE_AFTER } else { RESOLVE_LIMIT + Duration::from_secs(5) };
-            match rx.recv_timeout(wait) {
-                Ok((_, Ok(resolved))) => return Ok(resolved),
-                Ok((way, Err((error, old)))) => {
-                    running -= 1;
-                    outdated |= old;
-                    let k = kind(way, &error);
-                    log::info!("{video_id}: {} falhou ({error})", way.key());
-                    if k == Kind::Song {
-                        return Err((error, outdated));
-                    }
-                    stopped |= k == Kind::Everyone;
-                    let r = rank(way, &error);
-                    if best.as_ref().is_none_or(|(b, _)| r < *b) {
-                        best = Some((r, error));
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-                    if may_start && let Some(way) = pending.pop_front() {
-                        log::info!("{video_id}: demorando; {} começa junto", way.key());
-                        if launch(way) {
-                            running += 1;
-                        }
-                    }
-                }
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
-            }
-        }
-        let error = best.map(|(_, e)| e).unwrap_or_else(|| "o yt-dlp falhou sem dizer por quê".to_owned());
-        Err((error, outdated))
-    }
-
     /// Um jeito, uma chamada do yt-dlp.
     fn attempt(&self, video_id: &str, way: Way, account: Option<&Account>) -> Result<Resolved, (String, bool)> {
         let (client, format, ip) = match way {
+            Way::Direct => return Err(("o pedido direto não passa pelo yt-dlp".to_owned(), false)),
             Way::Fast => (Some(FAST_CLIENT), FORMAT, Ip::V4),
             Way::Default => (None, FORMAT, Ip::V4),
             Way::Embed => (Some(EMBED_CLIENT), FORMAT, Ip::V4),
@@ -616,6 +582,101 @@ impl YtDlp {
             }
         }
     }
+}
+
+/// O endereço do áudio de uma música, com o que houver (o pedido direto, o
+/// yt-dlp ou os dois). Tenta os jeitos (`strategy::Way`) na ordem aprendida até um acertar.
+/// Um erro da música ou da rede para na hora (os outros dariam no
+/// mesmo); um erro do jeito passa ao seguinte. Se o da vez demora mais
+/// que `HEDGE_AFTER`, o seguinte começa junto. Cada resultado, até de
+/// quem perdeu a corrida, ensina a ordem da próxima música.
+pub fn resolve(direct: Option<&Direct>, ytdlp: Option<&YtDlp>, video_id: &str, account: Option<&Account>) -> Result<Resolved, (String, bool)> {
+    let started = Instant::now();
+    let mut pending: VecDeque<Way> = strategy::current_order(account.is_some(), now())
+        .into_iter()
+        .filter(|w| if *w == Way::Direct { direct.is_some() } else { ytdlp.is_some() })
+        .collect();
+    let (tx, rx) = std::sync::mpsc::channel::<(Way, Result<Resolved, (String, bool)>)>();
+    let launch = |way: Way| {
+        let (direct, ytdlp, id, account, tx) = (direct.cloned(), ytdlp.cloned(), video_id.to_owned(), account.cloned(), tx.clone());
+        let spawned = std::thread::Builder::new().name("resolver".into()).spawn(move || {
+            let t = Instant::now();
+            let result = match (way, direct, ytdlp) {
+                (Way::Direct, Some(d), _) => d.resolve(&id).map_err(|e| (e, false)),
+                (_, _, Some(y)) => y.attempt(&id, way, account.as_ref()),
+                _ => Err(("o yt-dlp não está instalado".to_owned(), false)),
+            }
+            .map(|r| Resolved { way: Some(way.key().to_owned()), resolved_at: now(), ..r });
+            match &result {
+                Ok(r) => strategy::success(way, t.elapsed().as_millis() as u64, r.format_id.as_deref() == Some("141"), now()),
+                Err((error, _)) if kind(way, error) == Kind::Way => strategy::failure(way, now()),
+                Err(_) => {}
+            }
+            let _ = tx.send((way, result));
+        });
+        if let Err(error) = &spawned {
+            log::warn!("thread do yt-dlp: {error}");
+        }
+        spawned.is_ok()
+    };
+    let mut running = 0;
+    let mut patience = HEDGE_AFTER;
+    let mut stopped = false;
+    let mut outdated = false;
+    let mut best: Option<(u8, String)> = None;
+    loop {
+        // Começa o próximo se há vaga: sempre que nada roda, e junto com
+        // o da vez quando ele passou do `HEDGE_AFTER`.
+        let may_start = !stopped && running < MAX_PARALLEL && started.elapsed() < RESOLVE_BUDGET;
+        if running == 0 {
+            match pending.pop_front().filter(|_| may_start) {
+                Some(way) => {
+                    patience = match way {
+                        Way::Direct => DIRECT_HEDGE_AFTER,
+                        // Um teste da conta (~8 s), não uma espera: o direto
+                        // começa junto, e a conta ensina a ordem quando acabar.
+                        w if w.uses_account() && !strategy::premium(now()) => ACCOUNT_PROBE_HEAD_START,
+                        _ => HEDGE_AFTER,
+                    };
+                    if launch(way) {
+                        running += 1;
+                    }
+                    continue;
+                }
+                None => break,
+            }
+        }
+        let wait = if may_start && !pending.is_empty() { patience } else { RESOLVE_LIMIT + Duration::from_secs(5) };
+        match rx.recv_timeout(wait) {
+            Ok((_, Ok(resolved))) => return Ok(resolved),
+            Ok((way, Err((error, old)))) => {
+                running -= 1;
+                outdated |= old;
+                let k = kind(way, &error);
+                log::info!("{video_id}: {} falhou ({error})", way.key());
+                if k == Kind::Song {
+                    return Err((error, outdated));
+                }
+                stopped |= k == Kind::Everyone;
+                let r = rank(way, &error);
+                if best.as_ref().is_none_or(|(b, _)| r < *b) {
+                    best = Some((r, error));
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                if may_start && let Some(way) = pending.pop_front() {
+                    log::info!("{video_id}: demorando; {} começa junto", way.key());
+                    patience = HEDGE_AFTER;
+                    if launch(way) {
+                        running += 1;
+                    }
+                }
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+    }
+    let error = best.map(|(_, e)| e).unwrap_or_else(|| "o yt-dlp falhou sem dizer por quê".to_owned());
+    Err((error, outdated))
 }
 
 fn http() -> Result<reqwest::blocking::Client, String> {
@@ -957,7 +1018,7 @@ mod tests {
         let memory = std::env::temp_dir().join(format!("musicfast-teste-memoria-{}.json", std::process::id()));
         strategy::remember_in(memory.clone());
         let started = Instant::now();
-        let r = y.resolve("djV11Xbc914", None).unwrap_or_else(|e| panic!("{}", e.0));
+        let r = resolve(None, Some(&y), "djV11Xbc914", None).unwrap_or_else(|e| panic!("{}", e.0));
         println!("resolvido em {} ms", started.elapsed().as_millis());
         let bytes = crate::source::fetch(&crate::source::http_client(), &r).unwrap_or_else(|_| panic!("download"));
         crate::source::Decoder::open(bytes).expect("decodificador");
@@ -998,6 +1059,8 @@ mod tests {
         assert_eq!(kind(Way::Fast, &gone), Kind::Song);
         // O embutido diz indisponível ao que só não aceita ser embutido.
         assert_eq!(kind(Way::Embed, &gone), Kind::Way);
+        // O direto não dá a música por perdida: o yt-dlp confirma.
+        assert_eq!(kind(Way::Direct, &gone), Kind::NeedsAccount);
         assert_eq!(kind(Way::Fast, &age), Kind::NeedsAccount);
         assert_eq!(kind(Way::Account, &age), Kind::Song);
         assert_eq!(kind(Way::Fast, &offline), Kind::Everyone);

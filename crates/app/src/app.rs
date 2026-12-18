@@ -215,7 +215,7 @@ impl MusicApp {
             bin: paths.bin.clone(),
             cookies: paths.root.join("tmp"),
         };
-        let offline = Offline::open(folders, saved.downloads_dir.clone(), Arc::new(move || offline_waker.request_repaint()));
+        let offline = Offline::open(folders, client.clone(), saved.downloads_dir.clone(), Arc::new(move || offline_waker.request_repaint()));
         let player = Player::start(
             Config {
                 bin_dir: paths.bin.clone(),
@@ -1959,7 +1959,7 @@ impl eframe::App for MusicApp {
         if viz_on {
             self.analyzer.update(&self.player, ctx.input(|i| i.time));
             if self.snap.status == Status::Playing || self.analyzer.moving() {
-                ctx.request_repaint_after(crate::viz::FRAME);
+                crate::viz::repaint_in(&ctx, crate::viz::FRAME);
             }
         }
         crate::look::ensure_lyrics_fonts(&ctx, &self.look.lyrics, &mut self.lyrics_fonts);

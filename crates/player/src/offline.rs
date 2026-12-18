@@ -16,9 +16,10 @@ use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
-use musicfast_ytm::{Thumb, Thumbs, Track};
+use musicfast_ytm::{Client, Thumb, Thumbs, Track};
 use serde::{Deserialize, Serialize};
 
+use crate::direct::Direct;
 use crate::m4a::{self, Tags};
 use crate::source::{FetchError, fetch_with, http_client};
 use crate::ytdlp::{self, Account, YtDlp};
@@ -92,24 +93,29 @@ pub struct Folders {
     pub cookies: PathBuf,
 }
 
+/// Quantos endereços recusados (403) um download aguenta: cada recusa põe de
+/// lado o jeito que o deu (`Resolved::refused`).
+const MAX_REFUSED: u32 = 3;
+
 pub struct Offline {
     index: PathBuf,
     default_dir: PathBuf,
     covers: PathBuf,
     bin_dir: PathBuf,
     cookie_dir: PathBuf,
+    client: Arc<Client>,
     inner: Mutex<Inner>,
     notify: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl Offline {
     /// `chosen`: a pasta que a pessoa escolheu para os downloads novos.
-    pub fn open(folders: Folders, chosen: Option<PathBuf>, notify: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
+    pub fn open(folders: Folders, client: Arc<Client>, chosen: Option<PathBuf>, notify: Arc<dyn Fn() + Send + Sync>) -> Arc<Self> {
         let read = |path: &Path| -> Option<Vec<Entry>> { serde_json::from_slice(&std::fs::read(path).ok()?).ok() };
         // As primeiras versões guardavam o índice dentro da pasta padrão.
         let mut entries = read(&folders.index).or_else(|| read(&folders.default_dir.join(INDEX))).unwrap_or_default();
         let Folders { index, default_dir, covers, bin, cookies } = folders;
-        let me = Arc::new(Self { index, default_dir, covers, bin_dir: bin, cookie_dir: cookies, inner: Mutex::new(Inner::default()), notify });
+        let me = Arc::new(Self { index, default_dir, covers, bin_dir: bin, cookie_dir: cookies, client, inner: Mutex::new(Inner::default()), notify });
         // O arquivo apagado pelo Explorer sai da lista.
         let before = entries.len();
         entries.retain(|e| me.file_of(e).is_file());
@@ -325,18 +331,22 @@ impl Offline {
         let t = musicfast_i18n::t();
         let id = track.video_id.as_str();
         self.set(id, Step::Resolving);
-        let ytdlp = match YtDlp::locate(&self.bin_dir) {
-            Some(y) => y,
-            None => {
-                let _ = std::fs::create_dir_all(&self.bin_dir);
-                ytdlp::install(&self.bin_dir).map_err(|e| t.ytdlp_install_failed(&e))?
-            }
-        };
+        let mut ytdlp = YtDlp::locate(&self.bin_dir);
         let account = self.lock().account.clone().map(|cookie| Account { cookie, dir: self.cookie_dir.clone() });
         let http = http_client();
-        let mut retried = false;
+        let direct = Direct::new(http.clone(), self.client.clone());
+        let mut refused = 0;
         let audio = loop {
-            let resolved = ytdlp.resolve(id, account.as_ref()).map_err(|(error, _)| error)?;
+            let resolved = match ytdlp::resolve(Some(&direct), ytdlp.as_ref(), id, account.as_ref()) {
+                Ok(r) => r,
+                // O direto não bastou e não há yt-dlp: instala e tenta com ele.
+                Err(_) if ytdlp.is_none() => {
+                    let _ = std::fs::create_dir_all(&self.bin_dir);
+                    ytdlp = Some(ytdlp::install(&self.bin_dir).map_err(|e| t.ytdlp_install_failed(&e))?);
+                    continue;
+                }
+                Err((error, _)) => return Err(error),
+            };
             self.set(id, Step::Downloading(None));
             let mut progress = |got: u64, total: Option<u64>| {
                 let fraction = total.filter(|&n| n > 0).map(|n| (got as f64 / n as f64).min(1.0) as f32);
@@ -344,10 +354,11 @@ impl Offline {
                 let fraction = fraction.map(|f| (f * 50.0).floor() / 50.0);
                 self.set(id, Step::Downloading(fraction));
             };
-            match fetch_with(&http, &resolved, &mut progress) {
+            match fetch_with(&http, &resolved, &mut progress, None) {
                 Ok(audio) => break audio,
-                Err(FetchError::Expired) if !retried => {
-                    retried = true;
+                Err(FetchError::Expired) if refused < MAX_REFUSED => {
+                    refused += 1;
+                    resolved.refused();
                     self.set(id, Step::Resolving);
                 }
                 Err(FetchError::Expired) => return Err(t.audio_url_refused.into()),
@@ -470,8 +481,9 @@ mod tests {
         ];
         // O índice antigo, dentro da pasta padrão: é lido e passa para o novo lugar.
         std::fs::write(dir.join(INDEX), serde_json::to_vec(&entries).unwrap()).unwrap();
+        let client = Arc::new(Client::new("pt", "BR").unwrap());
         let folders = || Folders { index: dir.join("indice.json"), default_dir: dir.clone(), covers: dir.join("capas"), bin: dir.join("bin"), cookies: dir.join("tmp") };
-        let offline = Offline::open(folders(), None, Arc::new(|| {}));
+        let offline = Offline::open(folders(), client.clone(), None, Arc::new(|| {}));
         assert!(dir.join("indice.json").is_file());
         assert_eq!(offline.entries().len(), 1);
         assert_eq!(offline.path_of("abc123"), Some(dir.join("A - B.m4a")));
@@ -486,7 +498,7 @@ mod tests {
         offline.delete("abc123").unwrap();
         assert!(!dir.join("A - B.m4a").exists());
         assert_eq!(offline.state("abc123"), State::None);
-        let reopened = Offline::open(folders(), None, Arc::new(|| {}));
+        let reopened = Offline::open(folders(), client.clone(), None, Arc::new(|| {}));
         assert!(reopened.entries().is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -504,7 +516,8 @@ fn baixar_live() {
     let (tx, rx) = std::sync::mpsc::channel();
     let tx = Mutex::new(tx);
     let folders = Folders { index: out.join("baixadas.json"), default_dir: out.join("padrao"), covers: out.join("capas"), bin, cookies: out.join("tmp") };
-    let offline = Offline::open(folders, Some(out.join("baixadas")), Arc::new(move || {
+    let client = Arc::new(Client::new("pt", "BR").unwrap());
+    let offline = Offline::open(folders, client, Some(out.join("baixadas")), Arc::new(move || {
         let _ = tx.lock().unwrap().send(());
     }));
     let track = Track {

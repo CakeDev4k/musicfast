@@ -9,6 +9,8 @@ Registro das passadas de otimização e estabilidade, no formato do
 |---|---|---|
 | `musicfast --medir` (com a saída redirecionada: `musicfast.exe --medir \| Out-String`) | CPU de cada quadro das telas de verdade (`page::show`, `side::queue_list`) num contexto egui sem janela, rolando com a roda: construção (`run_ui`) e tesselação, p50/p95/máx em 150 quadros depois de 10 de aquecimento; o tempo das fontes e do primeiro quadro; e os vértices do último quadro, que provam que a tela desenhou (recusa medir abaixo de 2.000) | GPU, driver, espera do vsync; download e decodificação das capas (elas entram já como textura); a barra do player e a coluna da esquerda |
 | `pwsh -File tools\medir-processo.ps1 [-Segundos 20]` | o processo que está rodando: CPU no intervalo (% de um núcleo, todas as threads), conjunto de trabalho e pico, memória privada, threads, handles | a memória de vídeo das texturas (fica no driver); o que o app está fazendo no momento — anote a tela e se está tocando |
+| `musicfast --medir-janela <quadros/s> [sem-visual]` (com a CPU lida de fora) | o que o `--medir` não vê: driver, troca de quadros e quantos quadros saem de verdade. Janela fora dos monitores, sem foco, 9 s | o player e a rede; o visualizador é de demonstração |
+| `cargo run --release -p musicfast-player --example novas -- <pasta com bin/> <id>…` | do pedido ao primeiro som de músicas fora do cache, e um pulo para 100 s logo depois | a tela |
 | `cargo test -p musicfast` | `covers::fit_square` (capa reduzida, tarjas cortadas, capa pequena não ampliada) | — |
 
 O executável de antes de cada passada fica em `target\medir\base\` para as
@@ -500,3 +502,110 @@ dono, sem a conta):
 - O build de release no app rodando (o CI compila e testa; o teste acima
   foi no de debug).
 - A página com a conta (a pasta isolada não tinha a sessão).
+
+## 5. Quinta passada — música nova sem abrir o yt-dlp (18/12/2026)
+
+**Sintoma.** Queixa do dono: demora para abrir e, "principalmente em músicas
+diferentes e novas", para iniciar e baixar.
+
+### 5.1 O yt-dlp levava ~2,5 s para um pedido de ~0,15 s
+0,7 s são abrir o programa, e quase todo o resto é baixar a página do vídeo.
+`direct.rs` faz o pedido do `player` (o mesmo cliente `visionos`, com o
+`visitorData` que o catálogo já tem) pela conexão aberta. O yt-dlp é a
+reserva: entra se o direto falha ou passa de 1,5 s.
+
+### 5.2 O 403 depois de 1 MB
+Parte das sessões recebe só o primeiro 1 MB do arquivo (formato 140) e 403 no
+resto. O yt-dlp abre uma sessão por música; quando caía numa dessas, a música
+pagava a resolução duas vezes e, no segundo 403, era pulada. Agora o 403 vai
+para a lista HLS da mesma resposta (`direct::fetch_hls`, 8 pedaços por vez,
+`m4a::from_adts`). E um endereço novo recusado põe o jeito de lado
+(`Resolved::refused`): antes contava como acerto.
+
+| `--example novas` (clique → som, fora do cache) | Antes | Depois |
+|---|---|---|
+| sessão nova | 2.205–2.905 ms (8 músicas) | 169–321 ms (8 músicas) |
+| sessão limitada a 1 MB, pelo HLS (a instalada e uma nova que caiu no grupo; 3 rodadas) | — | 550–803 ms; a primeira, 943–1.128 ms |
+| sem yt-dlp na pasta | espera a instalação | 329–335 ms |
+
+### 5.3 O teste semanal da conta segurava uma música
+Sem Premium, a conta ia na frente uma vez por semana (~8 s). Agora o direto
+corre junto, e um jeito da conta é testado por vez.
+
+### 5.4 A abertura
+O log daquela abertura: "primeiro quadro em 14.279 ms", quase tudo entre criar
+a janela e o driver de OpenGL. **Não reproduzido**: `--medir-abertura` dá
+208–329 ms (um `.exe` nunca visto pelo antivírus, +0,75 s). O yt-dlp levou os
+mesmos 14 s para um `--version` que leva 0,7 s, então a máquina inteira estava
+travada. O que saiu da abertura: o yt-dlp aquecido à toa (só quando ele é o
+primeiro da ordem) e a manutenção, 15 s depois. Nenhum dos dois explica os
+14 s: rodam depois da janela. O log agora separa "janela e OpenGL em N ms".
+
+**Instrumento que mentia.** Um script em Python com a sessão do dono deu 403
+em tudo e sugeria que o app não tocava nada novo. O `novas` no código antigo
+tocou todas: a diferença era a sessão, não o cliente.
+
+**Cobertura.** `direct::tests` (4, e `direto_live`), `m4a::tests` (ADTS → MP4
+com os mesmos quadros; pedaço cortado recusado), `strategy::tests` (o direto
+volta para a frente depois do castigo; a conta testada com o direto atrás).
+
+**Não conferido.** O app novo aberto de verdade (havia uma cópia em uso), uma
+conta Premium, o teste da conta (5.3) com uma conta real (só a ordem tem teste), e o YouTube negando o pedido direto num uso real.
+
+## 6. Sexta passada — tocar antes de baixar, fontes lembradas e o ritmo de verdade (18/12/2026)
+
+**Sintoma.** O dono pediu mais antes de instalar a §5.
+
+### 6.1 A música toca com os primeiros ~30 s
+Na sessão limitada (§5.2), depois do endereço vinham três idas à rede (lista
+principal ~170 ms, lista do áudio ~200 ms, pedaços ~130 ms) antes do primeiro
+som. O arquivo entrega o começo mesmo a essas sessões: `source::HEAD` (512 kB)
+toca em ~30 ms (`RCmd::Play` com `partial`) e o resto entra por baixo
+(`RCmd::Extend`, `Decoder::take_over`): troca só o leitor do arquivo e
+mantém o decodificador AAC, então a emenda não se ouve. Numa rede lenta o
+mesmo vale para o arquivo comum, se o resto ainda for demorar mais de 300 ms.
+
+| `--example novas`, sessão do dono (limitada) | Antes (§5) | Depois |
+|---|---|---|
+| clique → som | 550–803 ms; a primeira 943–1.128 ms | 106–180 ms; a primeira 244 ms |
+| pular para 100 s logo em seguida (além do começo) | — | 430–780 ms |
+
+Sessão comum: 156–275 ms (era 169–321 ms na §5).
+
+### 6.2 Cache das tocadas de 300 MB para 1 GB
+Estava cheio (290,6 MB, 55 músicas): a repetida de poucos dias atrás já
+tinha saído. Cabem ~190.
+
+### 6.3 As fontes do sistema são lembradas
+`font_memory.rs`: a procura abria todas as fontes instaladas a cada abertura
+(duas voltas, com uma fonte escolhida para a letra: 0,1 s e 0,5 s com o disco
+quente; 4.034 ms a primeira volta na primeira leitura do dia). Agora as
+escolhas ficam em `fontes.json`, e só esses 14 arquivos são lidos (10 ms, disco
+quente). Procura de novo se uma pasta de fontes, um arquivo ou o idioma mudou.
+
+### 6.4 O visualizador andava a 56 quadros por segundo, não a 30
+O egui desconta um quadro do monitor do prazo pedido
+(`request_repaint_after`): os 33 ms da §2.1 viravam 16. A tabela "60 → 30"
+de lá era conta, nunca contagem. `viz::repaint_in` devolve o desconto.
+
+| `--medir-janela`, 3 rodadas alternadas | Quadros em 9 s | CPU (% de um núcleo) |
+|---|---|---|
+| ritmo antigo | 474–476 | 11,5 / 12,2 / 12,5 |
+| ritmo corrigido | 267–271 | 6,2 / 6,5 / 6,5 |
+
+A letra e os arcos de "carregando" pedem 33 ms e têm o mesmo desconto. Ficaram
+como estavam: a letra anda mais lisa a 60, e trocar isso é escolha do dono.
+
+**Cobertura.** `source::tests::emenda_live` (YouTube): começo + resto é igual,
+amostra por amostra, a tocar o arquivo inteiro, pelo HLS e pelo arquivo, do
+início e depois de uma busca. `engine::tests`: pulo além do começo espera o
+resto; resto que não vem recomeça de onde estava e depois avisa; a próxima não
+disputa a rede. `font_memory::tests`: as fontes lembradas são as mesmas da
+procura completa (bytes, ajustes e ordem); pasta mudada esquece tudo.
+
+**Instalado em 18/12/2026.** Primeiro quadro em 507 ms, página inicial guardada
+na tela, `fontes.json` gravado (105 kB), nenhum pânico, 0,6% de CPU parado.
+
+**Não conferido.** Música nova e botões usados na tela; uma rede lenta de verdade
+(§6.1); a primeira leitura das fontes do dia com o `fontes.json`; o ganho do
+visualizador com o player tocando (a medida é da janela de teste).

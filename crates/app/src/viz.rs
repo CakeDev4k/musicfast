@@ -166,6 +166,15 @@ impl VizCfg {
 /// a queda das faixas usa o tempo real (`dt`), então o movimento não muda.
 pub const FRAME: std::time::Duration = std::time::Duration::from_millis(33);
 
+/// Pede o próximo quadro daqui a `wait` de verdade. O `request_repaint_after`
+/// desconta um quadro do monitor (16,7 ms) para não passar do prazo: pedir 33
+/// ms dava 56 quadros por segundo, não 30 (medido em 18/12/2026,
+/// `--medir-janela`).
+pub fn repaint_in(ctx: &egui::Context, wait: std::time::Duration) {
+    let early = std::time::Duration::try_from_secs_f32(ctx.input(|i| i.predicted_dt)).unwrap_or_default();
+    ctx.request_repaint_after(wait + early);
+}
+
 const FFT: usize = 2048;
 /// As faixas que o analisador calcula; `VizCfg::count` junta de várias em uma.
 pub const BANDS: usize = 96;

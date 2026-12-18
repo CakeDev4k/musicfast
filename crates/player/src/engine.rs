@@ -6,8 +6,8 @@
 //! o dispositivo fica sem callbacks (fastframe-audio) e esta thread acorda a
 //! cada 10 s só até o fastframe soltar o dispositivo (5 min).
 //!
-//! **Rápido é resolver antes.** Resolver custa ~3 s (ver `ytdlp`); baixar,
-//! ~0,2 s. Então a próxima da fila é resolvida, baixada e entregue ao
+//! **Rápido é resolver antes.** Resolver custa ~0,2 s direto (`direct`) ou
+//! ~3 s pelo yt-dlp; baixar, 0,1 a 0,8 s. Então a próxima da fila é resolvida, baixada e entregue ao
 //! callback já decodificável enquanto a atual toca (troca sem intervalo), a
 //! linha sob o mouse é resolvida antes do clique (`Warm`), e cada endereço
 //! fica guardado em disco até vencer.
@@ -24,9 +24,10 @@ use fastframe_audio::{Maintained, Output, OutputOptions};
 use musicfast_ytm::{Client, Track, Watch};
 use serde::{Deserialize, Serialize};
 
+use crate::direct::Direct;
 use crate::disk_cache::DiskCache;
 use crate::render::{Event, Loaded, RCmd, Renderer, Shared};
-use crate::source::{Audio, Decoder, FetchError, fetch, http_client};
+use crate::source::{Audio, Decoder, FetchError, Head, fetch_with, http_client};
 use crate::ytdlp::{self, Resolved, YtDlp, now};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -116,13 +117,15 @@ pub struct Config {
 /// O teto das músicas tocadas guardadas em disco: ~80 músicas comuns (1 MB
 /// por minuto em AAC de 128 kbps). Repetida, a música começa em ~10 ms em
 /// vez de ~3 s, e o YouTube recebe um pedido a menos (menos "não é um robô").
-pub const PLAYED_BUDGET: u64 = 300 * 1024 * 1024;
+pub const PLAYED_BUDGET: u64 = 1024 * 1024 * 1024;
 
 pub(crate) enum Msg {
     Cmd(Command),
     Audio(Event),
     Resolved { video_id: String, result: Result<Resolved, (String, bool)> },
     Fetched { video_id: String, result: Result<Audio, FetchError> },
+    /// O começo da música pedida (`secs` dele), antes do resto.
+    Head { video_id: String, bytes: Audio, secs: f64 },
     Queue { req: u64, result: Result<Watch, String> },
     /// A continuação do rádio, ou o autoplay do fim da fila. `req` é a fila
     /// de quando foi pedida: se outra a trocou, a resposta não serve mais.
@@ -232,6 +235,12 @@ struct Want {
 }
 
 const MAX_RESOLVING: usize = 3;
+/// A manutenção do yt-dlp (baixar ~10 MB e trocar ~80 arquivos, e na primeira
+/// vez o Deno, 43 MB) espera a janela e a primeira música saírem na frente.
+const MAINTENANCE_DELAY: Duration = Duration::from_secs(15);
+/// Quantos endereços recusados (403) uma música aguenta antes do aviso. Cada
+/// recusa põe de lado o jeito que a deu, então a seguinte vem de outro.
+const MAX_REFUSED: u32 = 3;
 const BYTES_KEPT: usize = 4;
 /// O teto, em bytes, das músicas guardadas (`keep_bytes`). Quatro músicas
 /// comuns somam ~16 MB (32 MB a 256 kbps) e cabem; quatro mixes de 1 h
@@ -281,6 +290,8 @@ struct Engine {
     /// A conta para o yt-dlp, e onde o arquivo de cookies dele é escrito.
     account: Option<ytdlp::Account>,
     cookie_dir: PathBuf,
+    /// O pedido sem yt-dlp, tentado antes dele.
+    direct: Direct,
     ytdlp: Option<Arc<YtDlp>>,
     installing: bool,
     tried_update: bool,
@@ -295,7 +306,8 @@ struct Engine {
 
     resolved: HashMap<String, Resolved>,
     resolving: HashSet<String>,
-    retried: HashSet<String>,
+    /// Quantas vezes o endereço de cada música foi recusado nesta sessão.
+    retried: HashMap<String, u32>,
     bytes: VecDeque<(String, Audio)>,
     fetching: HashSet<String>,
 
@@ -308,6 +320,9 @@ struct Engine {
     want: Option<Want>,
     playing: Option<(String, u64)>,
     armed: Option<(String, u64)>,
+    /// A música que toca só com o começo (`source::HEAD`) e quantos segundos
+    /// ele tem; o resto ainda está descendo.
+    head: Option<(String, f64)>,
     next_token: u64,
     status: Status,
     step: Option<&'static str>,
@@ -353,6 +368,8 @@ impl Engine {
         let ytdlp = YtDlp::locate(&config.bin_dir).map(Arc::new);
         let data_dir = config.cache_file.parent().map(PathBuf::from).unwrap_or_else(|| config.bin_dir.clone());
         let cookie_dir = data_dir.join("tmp");
+        let http = http_client();
+        let direct = Direct::new(http.clone(), config.client.clone());
         ytdlp::clear_cookie_files(&cookie_dir);
         crate::strategy::remember_in(data_dir.join("estrategias.json"));
         Self {
@@ -367,7 +384,8 @@ impl Engine {
             rcmds: None,
             retired: None,
             client: config.client,
-            http: Arc::new(http_client()),
+            http: Arc::new(http),
+            direct,
             bin_dir: config.bin_dir,
             account: None,
             cookie_dir,
@@ -384,7 +402,7 @@ impl Engine {
             next_update_check: Instant::now() + UPDATE_CHECK_EVERY,
             resolved,
             resolving: HashSet::new(),
-            retried: HashSet::new(),
+            retried: HashMap::new(),
             bytes: VecDeque::new(),
             fetching: HashSet::new(),
             queue,
@@ -392,6 +410,7 @@ impl Engine {
             want: None,
             playing: None,
             armed: None,
+            head: None,
             next_token: 0,
             status: Status::Idle,
             step: None,
@@ -424,7 +443,11 @@ impl Engine {
         // PATH (winget), em ~3,9 s. Se só existe a segunda, a primeira vem em
         // segundo plano já na primeira música.
         self.spawn_maintenance();
-        if let Some(ytdlp) = self.ytdlp.clone() {
+        // Abrir o yt-dlp à toa lê ~80 arquivos e disputa o disco com a janela
+        // que está abrindo (14 s numa abertura fria, 18/12/2026): só quando a
+        // primeira música vai mesmo depender dele.
+        let direct_first = crate::strategy::current_order(self.account.is_some(), now()).first() == Some(&crate::strategy::Way::Direct);
+        if let Some(ytdlp) = self.ytdlp.clone().filter(|_| !direct_first) {
             answering("aquecer-yt-dlp", self.tx.clone(), None, move || {
                 ytdlp.warm();
                 None
@@ -488,6 +511,13 @@ impl Engine {
         // O endereço do pânico já foi para o panicos.log.
         log::error!("o player entrou em pânico; o que carregava parou");
         self.want = None;
+        if self.head.take().is_some() {
+            // O resto dela não vem mais: pausa onde está, e tocar a refaz.
+            self.rcmd(RCmd::Stop);
+            self.playing = None;
+            self.status = Status::Paused;
+            self.restore_at = Some(self.shared.position_ms.load(Ordering::Relaxed) as f64 / 1000.0);
+        }
         self.resolving.clear();
         self.fetching.clear();
         self.more_inflight = false;
@@ -559,6 +589,7 @@ impl Engine {
             Msg::Audio(event) => self.audio(event),
             Msg::Resolved { video_id, result } => self.on_resolved(video_id, result),
             Msg::Fetched { video_id, result } => self.on_fetched(video_id, result),
+            Msg::Head { video_id, bytes, secs } => self.on_head(video_id, bytes, secs),
             Msg::Queue { req, result } => self.on_queue(req, result),
             Msg::More { req, result } => self.on_more(req, result),
             Msg::Installed(result) => self.on_installed(result),
@@ -891,6 +922,7 @@ impl Engine {
         self.restore_at = None;
         self.playing = None;
         self.armed = None;
+        self.head = None;
         // A anterior para na hora: o clique tem resposta mesmo com a nova
         // ainda a 3 s de distância.
         self.rcmd(RCmd::Stop);
@@ -940,6 +972,9 @@ impl Engine {
         };
         if let Some(w) = self.want.as_mut() {
             w.start_at = secs;
+        } else if self.head.as_ref().is_some_and(|(_, has)| secs + 1.0 > *has) && let Some(i) = self.index {
+            // Além do que já desceu: espera o resto, que está a caminho.
+            return self.start(i, secs, self.status == Status::Playing);
         } else if self.playing.is_some() {
             self.rcmd(RCmd::Seek(secs));
         } else if self.status == Status::Paused {
@@ -978,8 +1013,6 @@ impl Engine {
         let Some(bytes) = self.bytes_for(&video_id) else {
             self.step = Some(if self.resolved.get(&video_id).is_some_and(|r| r.fresh(now())) {
                 musicfast_i18n::t().downloading
-            } else if self.ytdlp.is_none() {
-                musicfast_i18n::t().preparing_ytdlp
             } else {
                 musicfast_i18n::t().fetching_audio
             });
@@ -1000,29 +1033,79 @@ impl Engine {
                 return self.fail_current(error);
             }
         };
+        if let Some(d) = decoder.duration {
+            self.duration = Some(d);
+        }
+        if self.launch(decoder, false) {
+            self.prepare_next();
+            self.extend_radio();
+        }
+    }
+
+    /// Entrega a música pedida ao callback. `partial`: só o começo dela.
+    /// `false` se não há saída de áudio.
+    fn launch(&mut self, decoder: Decoder, partial: bool) -> bool {
         if !self.ensure_output() {
             self.want = None;
             self.status = Status::Idle;
             self.step = None;
-            return;
+            return false;
         }
         let want = self.want.take().expect("want");
-        if let Some(d) = decoder.duration {
-            self.duration = Some(d);
-        }
         self.failures = 0;
         self.step = None;
         self.rcmd(RCmd::Fade(1.0));
-        self.rcmd(RCmd::Play(Box::new(Loaded { token: want.token, decoder, start_at: want.start_at })));
-        self.playing = Some((video_id, want.token));
+        self.rcmd(RCmd::Play(Box::new(Loaded { token: want.token, decoder, start_at: want.start_at, partial })));
+        self.playing = Some((want.video_id, want.token));
         if want.autoplay {
             self.play_output();
             self.status = Status::Playing;
         } else {
             self.status = Status::Paused;
         }
+        true
+    }
+
+    /// O começo da música pedida chegou antes do resto: já toca.
+    fn on_head(&mut self, video_id: String, bytes: Audio, secs: f64) {
+        if !self.want.as_ref().is_some_and(|w| w.video_id == video_id && w.start_at + 5.0 < secs) {
+            return;
+        }
+        // Se não abre, o arquivo inteiro vem logo atrás.
+        let Ok(decoder) = Decoder::open(bytes) else { return };
+        if self.launch(decoder, true) {
+            log::info!("{video_id}: tocando com os primeiros {secs:.0} s");
+            self.head = Some((video_id, secs));
+        }
+    }
+
+    fn is_head(&self, video_id: &str) -> bool {
+        self.head.as_ref().is_some_and(|(id, _)| id == video_id) && self.playing.as_ref().is_some_and(|(id, _)| id == video_id)
+    }
+
+    /// O resto da música que já tocava só com o começo.
+    fn extend_head(&mut self, video_id: &str) {
+        let decoder = self.bytes_for(video_id).ok_or_else(String::new).and_then(Decoder::open);
+        let (Ok(decoder), Some((_, token))) = (decoder, self.playing.clone()) else { return self.lose_head(video_id) };
+        self.head = None;
+        if let Some(d) = decoder.duration {
+            self.duration = Some(d);
+        }
+        self.rcmd(RCmd::Extend(Box::new(Loaded { token, decoder, start_at: 0.0, partial: false })));
         self.prepare_next();
         self.extend_radio();
+    }
+
+    /// O resto não veio: recomeça de onde está pelo caminho comum, que tenta
+    /// de novo e, se falhar, avisa. Sem outro começo (`retried`), para uma
+    /// música que nunca chega inteira não ficar num laço.
+    fn lose_head(&mut self, video_id: &str) {
+        log::warn!("{video_id}: o resto da música não veio; pedindo de novo");
+        *self.retried.entry(video_id.to_owned()).or_default() += 1;
+        let at = self.shared.position_ms.load(Ordering::Relaxed) as f64 / 1000.0;
+        if let Some(i) = self.index {
+            self.start(i, at, self.status == Status::Playing);
+        }
     }
 
     fn fail_current(&mut self, error: String) {
@@ -1075,20 +1158,16 @@ impl Engine {
     }
 
     fn resolve(&mut self, video_id: &str) {
-        let Some(ytdlp) = self.ytdlp_or_install() else {
-            // Sem yt-dlp e sem instalação a caminho, ninguém levaria a música
-            // adiante: ela ficaria carregando para sempre.
-            if !self.installing && self.is_wanted(video_id) {
-                self.fail_here(musicfast_i18n::t().ytdlp_unavailable.into());
-            }
-            return;
-        };
+        // Sem yt-dlp a música não espera a instalação: o pedido direto já
+        // sai, e só se ele falhar é que ela espera (`on_resolved`).
+        let ytdlp = self.ytdlp_or_install();
+        let direct = self.direct.clone();
         self.resolving.insert(video_id.to_owned());
         let video_id = video_id.to_owned();
         let account = self.account.clone();
         let failed = Msg::Resolved { video_id: video_id.clone(), result: Err(("erro interno ao ler a resposta do yt-dlp".into(), false)) };
         answering("resolver", self.tx.clone(), Some(failed), move || {
-            let result = ytdlp.resolve(&video_id, account.as_ref());
+            let result = ytdlp::resolve(Some(&direct), ytdlp.as_deref(), &video_id, account.as_ref());
             Some(Msg::Resolved { video_id, result })
         });
     }
@@ -1138,6 +1217,7 @@ impl Engine {
         // Só a consulta diária tem quem espere por ela (`installing`).
         let failed = due.then(|| Msg::Updated(Err("erro interno na consulta do yt-dlp".into())));
         answering("manutencao-yt-dlp", self.tx.clone(), failed, move || {
+            std::thread::sleep(MAINTENANCE_DELAY);
             let _ = std::fs::create_dir_all(&dir);
             if let Err(error) = ytdlp::ensure_deno(&dir) {
                 log::warn!("Deno não instalado: {error}");
@@ -1157,6 +1237,13 @@ impl Engine {
                 // Não tentar de novo a cada música (`ytdlp_or_install`).
                 self.tried_update = true;
                 self.install_failed_at = Some(Instant::now());
+                // A música pode estar vindo pelo pedido direto: aí a falha da
+                // instalação não é dela, e nada para.
+                let coming = self.want.as_ref().is_some_and(|w| self.resolving.contains(&w.video_id) || self.fetching.contains(&w.video_id));
+                if self.ytdlp.is_none() && (coming || self.want.is_none()) {
+                    log::warn!("o yt-dlp (a reserva) não instalou: {error}");
+                    return;
+                }
                 if self.ytdlp.is_none() {
                     self.say(musicfast_i18n::t().ytdlp_install_failed(&error.to_string()));
                     if self.want.is_some() {
@@ -1181,8 +1268,15 @@ impl Engine {
         let http = self.http.clone();
         let played = self.played.clone();
         let failed = Msg::Fetched { video_id: r.video_id.clone(), result: Err(FetchError::Other("erro interno no download".into())) };
+        // Só a que a pessoa espera toca antes de chegar inteira.
+        let head = (self.is_wanted(&r.video_id) && !self.retried.contains_key(&r.video_id)).then(|| {
+            let (tx, video_id) = (self.tx.clone(), r.video_id.clone());
+            Box::new(move |bytes, secs| {
+                let _ = tx.send(Msg::Head { video_id, bytes, secs });
+            }) as Head
+        });
         answering("download", self.tx.clone(), Some(failed), move || {
-            let result = fetch(&http, &r);
+            let result = fetch_with(&http, &r, &mut |_, _| {}, head);
             // Para o disco em outra thread: a música não espera a escrita.
             if let (Some(played), Ok(bytes)) = (played, &result) {
                 let (video_id, bytes) = (r.video_id.clone(), bytes.clone());
@@ -1222,7 +1316,7 @@ impl Engine {
             Ok(r) => {
                 self.resolved.insert(video_id.clone(), r.clone());
                 self.cache_dirty = true;
-                if self.is_wanted(&video_id) || self.is_next(&video_id) || self.is_restore(&video_id) {
+                if self.is_wanted(&video_id) || self.is_head(&video_id) || self.is_next(&video_id) || self.is_restore(&video_id) {
                     if self.is_wanted(&video_id) {
                         self.step = Some("Baixando");
                     }
@@ -1232,6 +1326,9 @@ impl Engine {
             Err((error, outdated)) => {
                 if ytdlp::is_bot_check(&error) {
                     self.bot_until = Some(Instant::now() + BOT_COOLDOWN);
+                }
+                if self.is_head(&video_id) {
+                    return self.lose_head(&video_id);
                 }
                 if self.ytdlp.as_ref().is_some_and(|y| !y.exe.is_file()) && !self.installing {
                     // O yt-dlp sumiu (um antivírus o pôs em quarentena, alguém
@@ -1248,6 +1345,19 @@ impl Engine {
                     // de novo (como o Download de Mídias faz).
                     self.error_update_at = Some(Instant::now());
                     self.spawn_install();
+                    return;
+                }
+                if self.ytdlp.is_none() {
+                    // O direto falhou e o yt-dlp ainda não está aqui: se ele
+                    // vem a caminho, `on_installed` retoma a música.
+                    if self.is_wanted(&video_id) {
+                        if self.installing {
+                            self.step = Some(musicfast_i18n::t().preparing_ytdlp);
+                        } else {
+                            let known = ytdlp::affects_every_song(&error);
+                            self.fail_here(if known { error } else { musicfast_i18n::t().ytdlp_unavailable.into() });
+                        }
+                    }
                     return;
                 }
                 if self.is_wanted(&video_id) {
@@ -1270,23 +1380,33 @@ impl Engine {
                 self.keep_bytes(video_id.clone(), bytes);
                 if self.is_wanted(&video_id) {
                     self.advance_want();
+                } else if self.is_head(&video_id) {
+                    self.extend_head(&video_id);
                 } else if self.is_next(&video_id) {
                     self.prepare_next();
                 }
             }
             Err(FetchError::Expired) => {
-                self.resolved.remove(&video_id);
+                if let Some(old) = self.resolved.remove(&video_id) {
+                    old.refused();
+                }
                 self.cache_dirty = true;
-                let relevant = self.is_wanted(&video_id) || self.is_next(&video_id);
-                if relevant && self.retried.insert(video_id.clone()) {
+                let relevant = self.is_wanted(&video_id) || self.is_head(&video_id) || self.is_next(&video_id);
+                let tries = self.retried.entry(video_id.clone()).or_default();
+                *tries += 1;
+                if relevant && *tries <= MAX_REFUSED {
                     self.resolve(&video_id);
                 } else if self.is_wanted(&video_id) {
                     self.fail_current(musicfast_i18n::t().audio_url_refused.into());
+                } else if self.is_head(&video_id) {
+                    self.lose_head(&video_id);
                 }
             }
             Err(FetchError::Other(error)) => {
                 if self.is_wanted(&video_id) {
                     self.fail_current(error);
+                } else if self.is_head(&video_id) {
+                    self.lose_head(&video_id);
                 }
             }
         }
@@ -1294,7 +1414,8 @@ impl Engine {
 
     /// Entrega ao callback a próxima música já decodificável.
     fn prepare_next(&mut self) {
-        if self.playing.is_none() {
+        // Com a atual ainda descendo, a próxima não disputa a conexão.
+        if self.playing.is_none() || self.head.is_some() {
             return;
         }
         let Some(ni) = self.next_index() else {
@@ -1319,7 +1440,7 @@ impl Engine {
                 self.next_token += 1;
                 let token = self.next_token;
                 self.armed = Some((video_id, token));
-                self.rcmd(RCmd::Arm(Some(Box::new(Loaded { token, decoder, start_at: 0.0 }))));
+                self.rcmd(RCmd::Arm(Some(Box::new(Loaded { token, decoder, start_at: 0.0, partial: false }))));
             }
             Err(error) => {
                 log::warn!("a próxima ({video_id}) não abre: {error}");
@@ -1642,6 +1763,54 @@ mod tests {
         // A mensagem seguinte é atendida e chega à tela.
         assert!(e.turn(Some(Msg::Cmd(Command::SetVolume(0.5)))));
         assert_eq!(e.snapshot.lock().unwrap().volume, 0.5);
+    }
+
+    /// Tocando "a" só com os primeiros 30 s; o resto ainda desce.
+    fn playing_a_head(name: &str) -> Engine {
+        let mut e = engine(name);
+        e.queue = Arc::new(vec![Track { video_id: "a".into(), ..Track::default() }, Track { video_id: "b".into(), ..Track::default() }]);
+        e.index = Some(0);
+        e.status = Status::Playing;
+        e.playing = Some(("a".into(), 1));
+        e.head = Some(("a".into(), 30.0));
+        // Nenhum teste vai à rede: o que pediria já está "a caminho".
+        e.fetching.insert("a".into());
+        e.resolving.insert("a".into());
+        e.resolving.insert("b".into());
+        e.shared.position_ms.store(12_000, Ordering::Relaxed);
+        e
+    }
+
+    #[test]
+    fn a_seek_past_the_head_waits_for_the_rest() {
+        let mut e = playing_a_head("busca");
+        e.seek(10.0);
+        assert!(e.want.is_none() && e.head.is_some(), "dentro do começo não espera nada");
+        e.seek(95.0);
+        let want = e.want.as_ref().expect("esperando o resto");
+        assert_eq!((want.start_at, want.autoplay, e.status), (95.0, true, Status::Loading));
+        assert!(e.head.is_none());
+    }
+
+    #[test]
+    fn a_rest_that_never_comes_restarts_where_it_was_and_then_warns() {
+        let mut e = playing_a_head("resto");
+        e.on_fetched("a".into(), Err(FetchError::Other("caiu".into())));
+        let want = e.want.as_ref().expect("pedindo de novo");
+        assert_eq!((want.start_at, want.autoplay, e.status), (12.0, true, Status::Loading));
+        // Sem outro começo: a segunda falha é a da música, com o aviso.
+        assert!(e.retried.contains_key("a") && e.head.is_none());
+        e.on_fetched("a".into(), Err(FetchError::Other("caiu".into())));
+        assert!(e.notice.is_some());
+        assert_eq!(e.index, Some(1));
+    }
+
+    #[test]
+    fn the_next_song_waits_while_the_current_one_comes_down() {
+        let mut e = playing_a_head("proxima");
+        e.resolving.remove("b");
+        e.prepare_next();
+        assert!(!e.resolving.contains("b"));
     }
 
     #[test]

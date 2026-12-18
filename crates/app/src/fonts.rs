@@ -9,9 +9,11 @@ use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
+use serde::{Deserialize, Serialize};
+
 /// Uma face de uma família: o arquivo, o índice dentro dele (nas coleções
 /// `.ttc`), o peso (400 normal, 700 negrito) e se é itálica.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Face {
     pub path: PathBuf,
     pub index: u32,
@@ -19,7 +21,7 @@ pub struct Face {
     pub italic: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Family {
     pub name: String,
     pub faces: Vec<Face>,
@@ -48,7 +50,7 @@ pub fn families(ctx: &egui::Context) -> Option<&'static [Family]> {
         let ctx = ctx.clone();
         let _ = std::thread::Builder::new().name("fontes-instaladas".into()).spawn(move || {
             let started = std::time::Instant::now();
-            let list = scan();
+            let list = crate::font_memory::families(scan);
             log::info!("{} famílias de fonte em {} ms", list.len(), started.elapsed().as_millis());
             let _ = FAMILIES.set(list);
             ctx.request_repaint();
@@ -63,7 +65,7 @@ pub fn family(name: &str) -> Option<&'static Family> {
     let list = match FAMILIES.get() {
         Some(list) => list,
         None => {
-            let list = scan();
+            let list = crate::font_memory::families(scan);
             let _ = FAMILIES.set(list);
             FAMILIES.get()?
         }
@@ -178,7 +180,7 @@ fn scan() -> Vec<Family> {
     list
 }
 
-fn font_dirs() -> Vec<PathBuf> {
+pub fn font_dirs() -> Vec<PathBuf> {
     let home = |rest: &str| std::env::var_os(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).map(|h| PathBuf::from(h).join(rest));
     let mut dirs: Vec<PathBuf> = Vec::new();
     #[cfg(windows)]
@@ -203,7 +205,7 @@ fn font_dirs() -> Vec<PathBuf> {
     dirs
 }
 
-fn collect(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
+pub fn collect(dir: &Path, out: &mut Vec<PathBuf>, depth: u32) {
     let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let path = entry.path();
