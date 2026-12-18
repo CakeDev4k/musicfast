@@ -11,5 +11,5 @@ pub mod source;
 pub mod strategy;
 pub mod ytdlp;
 
-pub use engine::{Command, Config, Player, Repeat, Snapshot, Status, curve};
+pub use engine::{Command, Config, MAX_VOLUME, Player, Repeat, Snapshot, Status, curve};
 pub use offline::Offline;

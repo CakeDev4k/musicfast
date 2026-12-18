@@ -146,6 +146,7 @@ pub struct Renderer {
     fade: f32,
     /// Coeficiente do filtro de um polo que suaviza volume e fade (~8 ms).
     k: f32,
+    limiter: Limiter,
     faded_out_sent: bool,
 }
 
@@ -168,6 +169,7 @@ impl Renderer {
             gain: 0.0,
             fade: 1.0,
             k: 0.003,
+            limiter: Limiter::new(44_100),
             faded_out_sent: true,
         }
     }
@@ -264,11 +266,41 @@ impl Renderer {
     }
 }
 
+/// O que impede o volume acima de 100% (`MAX_VOLUME`) de estourar: quanto
+/// multiplicar o quadro, já com o volume, para ele não passar de 0 dBFS. Até
+/// 100% o áudio quase nunca chega lá, e o fator fica em 1.
+///
+/// O ataque é imediato (o pico guardado nunca é menor que o do quadro, então
+/// a saída nunca passa do teto) e a volta é lenta, para o volume não pulsar a
+/// cada batida. Sem leitura antecipada: atrasar a saída atrasaria a letra e o
+/// visualizador junto.
+struct Limiter {
+    /// O maior pico recente, já com o volume aplicado.
+    peak: f32,
+    /// Quanto o pico guardado cai por amostra (constante de ~150 ms).
+    release: f32,
+}
+
+impl Limiter {
+    const CEILING: f32 = 1.0;
+
+    fn new(rate: u32) -> Self {
+        Self { peak: 0.0, release: (-1.0 / (0.150 * rate.max(1) as f32)).exp() }
+    }
+
+    fn reduce(&mut self, peak: f32) -> f32 {
+        let decayed = self.peak * self.release;
+        self.peak = if peak.is_finite() { peak.max(decayed) } else { decayed };
+        if self.peak > Self::CEILING { Self::CEILING / self.peak } else { 1.0 }
+    }
+}
+
 impl fastframe_audio::Render for Renderer {
     fn configure(&mut self, sample_rate: u32, channels: u16) {
         self.rate = sample_rate.max(8_000);
         self.channels = channels.max(1) as usize;
         self.k = 1.0 - (-1.0 / (0.008 * self.rate as f32)).exp();
+        self.limiter = Limiter::new(self.rate);
         self.shared.out_rate.store(self.rate, Ordering::Relaxed);
         if let Some(cur) = self.current.as_mut() {
             cur.resampler = Resampler::new(cur.loaded.decoder.rate, self.rate);
@@ -286,10 +318,13 @@ impl fastframe_audio::Render for Renderer {
             self.shared.scope.push((l + r) * 0.5);
             self.gain += (target - self.gain) * self.k;
             if ch == 1 {
-                frame[0] = (l + r) * 0.5 * self.gain;
+                let m = (l + r) * 0.5 * self.gain;
+                frame[0] = m * self.limiter.reduce(m.abs());
             } else {
-                frame[0] = l * self.gain;
-                frame[1] = r * self.gain;
+                let (l, r) = (l * self.gain, r * self.gain);
+                let reduce = self.limiter.reduce(l.abs().max(r.abs()));
+                frame[0] = l * reduce;
+                frame[1] = r * reduce;
                 for extra in &mut frame[2..] {
                     *extra = 0.0;
                 }
@@ -303,5 +338,43 @@ impl fastframe_audio::Render for Renderer {
             self.faded_out_sent = true;
             self.emit(Event::FadedOut);
         }
+    }
+}
+
+#[cfg(test)]
+mod limiter_tests {
+    use super::Limiter;
+
+    #[test]
+    fn ate_0_dbfs_nao_mexe_em_nada() {
+        let mut l = Limiter::new(48_000);
+        for i in 0..48_000 {
+            let x = (i as f32 * 0.05).sin() * 0.99;
+            assert_eq!(l.reduce(x.abs()), 1.0);
+        }
+    }
+
+    #[test]
+    fn o_reforco_nunca_passa_do_teto_e_volta_devagar() {
+        let mut l = Limiter::new(48_000);
+        // Um seno em 0,9 com 4× de ganho (o 200% do controle).
+        for i in 0..48_000 {
+            let x = (i as f32 * 0.05).sin() * 0.9 * 4.0;
+            assert!(x.abs() * l.reduce(x.abs()) <= 1.0 + 1e-6);
+        }
+        // Depois do silêncio, a redução some em menos de um segundo...
+        let mut last = 0.0;
+        for _ in 0..48_000 {
+            last = l.reduce(0.0);
+        }
+        assert_eq!(last, 1.0);
+    }
+
+    #[test]
+    fn amostra_invalida_nao_trava_o_limitador() {
+        let mut l = Limiter::new(48_000);
+        assert_eq!(l.reduce(f32::NAN), 1.0);
+        assert_eq!(l.reduce(f32::INFINITY), 1.0);
+        assert!(l.reduce(2.0) < 1.0);
     }
 }

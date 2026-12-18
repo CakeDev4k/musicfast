@@ -145,7 +145,7 @@ impl Player {
     /// `notify` é chamado a cada mudança do `Snapshot` (pedir um quadro).
     pub fn start(config: Config, notify: Arc<dyn Fn() + Send + Sync>) -> Self {
         let (tx, rx) = sync_channel(256);
-        let snapshot = Arc::new(Mutex::new(Snapshot { volume: config.volume, ..Snapshot::default() }));
+        let snapshot = Arc::new(Mutex::new(Snapshot { volume: config.volume.clamp(0.0, MAX_VOLUME), ..Snapshot::default() }));
         let revision = Arc::new(AtomicU64::new(0));
         let shared = Arc::new(Shared::default());
         shared.gain.store(curve(config.volume).to_bits(), Ordering::Relaxed);
@@ -209,10 +209,18 @@ impl Drop for Player {
     }
 }
 
-/// O volume do controle (0–1) em amplitude: o ouvido é logarítmico, e a
-/// curva quadrática deixa a metade do controle soar como metade.
+/// O teto do controle. 1,0 é o 100% de antes, o áudio do YouTube como
+/// chega; acima disso é reforço (pedido do dono, 29/11/2026), até 200% no
+/// controle, que a curva leva a 4× em amplitude (+12 dB). O que passaria de
+/// 0 dBFS o limitador do `render` segura, em vez de deixar o dispositivo
+/// cortar.
+pub const MAX_VOLUME: f32 = 2.0;
+
+/// O volume do controle (0–`MAX_VOLUME`) em amplitude: o ouvido é
+/// logarítmico, e a curva quadrática deixa a metade do controle soar como
+/// metade.
 pub fn curve(volume: f32) -> f32 {
-    let v = volume.clamp(0.0, 1.0);
+    let v = volume.clamp(0.0, MAX_VOLUME);
     v * v
 }
 
@@ -387,7 +395,7 @@ impl Engine {
             next_token: 0,
             status: Status::Idle,
             step: None,
-            volume: config.volume,
+            volume: config.volume.clamp(0.0, MAX_VOLUME),
             shuffle: false,
             repeat: Repeat::Off,
             duration: None,
@@ -762,7 +770,7 @@ impl Engine {
                 self.seek((position + delta).max(0.0));
             }
             Command::SetVolume(v) => {
-                self.volume = v.clamp(0.0, 1.0);
+                self.volume = v.clamp(0.0, MAX_VOLUME);
                 self.shared.gain.store(curve(self.volume).to_bits(), Ordering::Relaxed);
             }
             Command::Jump(i) => {

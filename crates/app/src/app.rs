@@ -1343,7 +1343,9 @@ impl MusicApp {
             playback,
             track,
             position: Duration::from_secs_f64(position.max(0.0)),
-            volume: Some(snap.volume as f64),
+            // Os controles do sistema conhecem só 0–1: o reforço aparece
+            // lá como o máximo.
+            volume: Some(snap.volume.min(1.0) as f64),
             shuffle: Some(snap.shuffle),
             repeat: Some(match snap.repeat {
                 Repeat::Off => np::Repeat::Off,
@@ -1665,7 +1667,7 @@ impl MusicApp {
             }
             let volume = self.snap.volume;
             if i.consume_key(Modifiers::COMMAND, Key::ArrowUp) {
-                actions.push(Action::Cmd(Command::SetVolume((volume + 0.05).min(1.0))));
+                actions.push(Action::Cmd(Command::SetVolume((volume + 0.05).min(musicfast_player::MAX_VOLUME))));
             }
             if i.consume_key(Modifiers::COMMAND, Key::ArrowDown) {
                 actions.push(Action::Cmd(Command::SetVolume((volume - 0.05).max(0.0))));
