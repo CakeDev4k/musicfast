@@ -195,7 +195,7 @@ pub static STRINGS: Strings = Strings {
     sign_in_in_window: "Inicia sesión en tu cuenta en la ventana de Google.",
     signed_out: "Cerraste la sesión.",
     storage: "Almacenamiento y caché",
-    storage_hint: "Las últimas canciones reproducidas se guardan (hasta 300 MB) para empezar al instante. La caché tiene límite y se limpia sola.",
+    storage_hint: "Las últimas canciones reproducidas se guardan (hasta 1 GB) para empezar al instante. La caché tiene límite y se limpia sola.",
     storage_songs: "Canciones reproducidas recientemente",
     storage_lyrics: "Letras",
     storage_covers: "Portadas",

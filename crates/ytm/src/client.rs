@@ -169,6 +169,13 @@ impl Client {
         self.visitor.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 
+    /// O `visitorData`, pedido na hora quando nenhuma chamada o trouxe ainda
+    /// (a primeira música da primeira abertura, antes de a página chegar).
+    pub fn fetch_visitor(&self) -> Result<String> {
+        self.post("visitor_id", "", json!({}))?;
+        self.visitor().ok_or_else(|| Error::Json("sem visitorData".into()))
+    }
+
     /// Entra (ou sai, com `None`) numa conta. As chamadas seguintes já vêm
     /// personalizadas: início, biblioteca, curtidas.
     pub fn set_auth(&self, auth: Option<Auth>) {

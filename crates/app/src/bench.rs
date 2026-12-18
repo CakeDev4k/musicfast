@@ -113,6 +113,64 @@ pub fn run() -> ! {
     std::process::exit(0)
 }
 
+/// Uma janela de verdade desenhando o início e o visualizador da barra, para
+/// medir de fora (`tools/medir-processo.ps1`) o que o `run` não vê: o driver
+/// e a troca de quadros. Fica fora da área dos monitores, sem foco e sem
+/// botão na barra de tarefas, e sai sozinha depois de `secs`.
+pub fn window(fps: f64, viz: bool, secs: f64) -> eframe::Result<()> {
+    struct Bench {
+        covers: Covers,
+        page: PageState,
+        viz: Option<crate::viz::VizCfg>,
+        wait: std::time::Duration,
+        started: Instant,
+        secs: f64,
+        frames: u32,
+    }
+    impl eframe::App for Bench {
+        fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+            let ctx = ui.ctx().clone();
+            let now = self.started.elapsed().as_secs_f64();
+            self.frames += 1;
+            if now > self.secs {
+                println!("{} quadros em {now:.1} s", self.frames);
+                std::process::exit(0);
+            }
+            self.covers.begin_frame(&ctx);
+            let (me, mut actions, style) = (Me::default(), Vec::new(), crate::look::LyricsStyle::default());
+            egui::Panel::bottom("barra").exact_size(72.0).show(ui, |ui| {
+                if let Some(cfg) = &self.viz {
+                    let (bands, wave) = crate::viz::demo(now);
+                    crate::viz::paint(ui.painter(), ui.max_rect(), crate::viz::Viz::Silk, cfg, &bands, &wave, None, now);
+                }
+            });
+            egui::CentralPanel::default().show(ui, |ui| {
+                let mut cx = Cx { covers: &mut self.covers, actions: &mut actions, me: &me, language: None, latency: 0.0, translate_lyrics: false, lyrics_style: &style, current: None, playing: true, offline: None };
+                page::show(ui, &mut cx, &View::Home, &self.page);
+            });
+            crate::viz::repaint_in(&ctx, self.wait);
+        }
+    }
+    let viewport = egui::ViewportBuilder::default().with_title("MusicFast --medir-janela").with_inner_size([1440.0, 890.0]).with_position([-6000.0, 100.0]).with_active(false).with_taskbar(false);
+    eframe::run_native(
+        "MusicFast --medir-janela",
+        eframe::NativeOptions { viewport, persist_window: false, ..Default::default() },
+        Box::new(move |cc| {
+            let ctx = &cc.egui_ctx;
+            ctx.set_fonts(fastframe_fonts::FontSetup::default().system_fallbacks(false).definitions());
+            ctx.set_theme(egui::Theme::Dark);
+            ctx.all_styles_mut(theme::apply);
+            let mut covers = Covers::new(ctx, Arc::new(reqwest::blocking::Client::new()), std::env::temp_dir().join("musicfast-medir-capas"));
+            for i in 0..COVERS {
+                covers.preload(ctx, &thumbs(i), ColorImage::filled([226, 226], egui::Color32::from_gray((40 + i * 3) as u8)));
+            }
+            let page = PageState { page: Some(Arc::new(home())), ..PageState::default() };
+            let wait = std::time::Duration::from_secs_f64(1.0 / fps);
+            Ok(Box::new(Bench { covers, page, viz: viz.then(Default::default), wait, started: Instant::now(), secs, frames: 0 }))
+        }),
+    )
+}
+
 fn ms(t: Instant) -> f64 {
     t.elapsed().as_secs_f64() * 1000.0
 }

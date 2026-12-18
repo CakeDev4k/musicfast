@@ -34,6 +34,8 @@ pub struct Paths {
     pub cover_cache: PathBuf,
     /// A página inicial da última vez, mostrada enquanto a de agora chega.
     pub home_cache: PathBuf,
+    /// Quais fontes do sistema o app usa (`font_memory`).
+    pub fonts: PathBuf,
     /// O perfil do WebView2 da janela de login.
     pub webview: PathBuf,
     /// As sessões e os perfis das contas além da primeira (`accounts`).
@@ -80,6 +82,7 @@ impl Paths {
             played: root.join("tocadas"),
             cover_cache: root.join("capas-cache"),
             home_cache: root.join("inicio.json"),
+            fonts: root.join("fontes.json"),
             log: root.join("musicfast.log"),
             panic_log: root.join("panicos.log"),
             root,

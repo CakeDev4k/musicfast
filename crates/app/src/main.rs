@@ -13,6 +13,7 @@ mod bench;
 mod covers;
 mod discord;
 mod dragout;
+mod font_memory;
 mod fonts;
 mod icon;
 mod jobs;
@@ -71,6 +72,28 @@ const VERBS: [(&str, &str); 4] = [
 /// Quando o processo começou: o log registra o primeiro quadro a partir daqui.
 pub static STARTED: OnceLock<std::time::Instant> = OnceLock::new();
 
+fn since_start() -> u128 {
+    STARTED.get().map_or(0, |t| t.elapsed().as_millis())
+}
+
+fn measure_opening() -> eframe::Result<()> {
+    let state = since_start();
+    std::hint::black_box(state::Saved::load(&Paths::new().state));
+    let loaded = since_start();
+    eframe::run_native(
+        "MusicFast",
+        eframe::NativeOptions { persist_window: false, ..Default::default() },
+        Box::new(move |cc| {
+            use eframe::glow::HasContext;
+            let window = since_start();
+            // SAFETY: o contexto acabou de ser criado e é o atual desta thread.
+            let gpu = cc.gl.as_ref().map(|gl| unsafe { gl.get_parameter_string(eframe::glow::RENDERER) });
+            println!("sessão {} ms; janela e OpenGL {} ms ({}); total {window} ms", loaded - state, window - loaded, gpu.unwrap_or_default());
+            std::process::exit(0);
+        }),
+    )
+}
+
 fn main() -> eframe::Result<()> {
     let _ = STARTED.set(std::time::Instant::now());
     // A janela de login é um processo à parte, aberto pela cópia que roda:
@@ -79,6 +102,15 @@ fn main() -> eframe::Result<()> {
         // O idioma vem do app que abriu a janela (`musicfast_i18n::ENV`).
         Some("--entrar") => login::window(login::profile_from_env(Paths::new().webview), std::env::args().nth(2).as_deref() == Some(login::SILENT)),
         Some("--medir") => bench::run(),
+        // `--medir-janela <quadros por segundo> [sem-visual]`
+        Some("--medir-janela") => {
+            let fps = std::env::args().nth(2).and_then(|a| a.parse().ok()).unwrap_or(30.0);
+            return bench::window(fps, std::env::args().nth(3).is_none(), 9.0);
+        }
+        // Quanto leva até a janela poder pintar (criar a janela, carregar o
+        // driver de OpenGL, as fontes). Sai antes de mostrar qualquer coisa,
+        // sem tocar nos dados nem na cópia que roda.
+        Some("--medir-abertura") => return measure_opening(),
         Some("--exportar-icone") => {
             let dir = std::env::args().nth(2).unwrap_or_else(|| ".".to_owned());
             if let Err(error) = icon::export(std::path::Path::new(&dir)) {
@@ -143,6 +175,7 @@ fn main() -> eframe::Result<()> {
         eprintln!("sem log: {error}");
     }
 
+    font_memory::remember_in(&paths.fonts);
     let saved = state::Saved::load(&paths.state);
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("MusicFast")
@@ -170,6 +203,9 @@ fn main() -> eframe::Result<()> {
         "MusicFast",
         options,
         Box::new(move |cc| {
+            // O trecho que o app não controla: o driver de vídeo. Separado no
+            // log para uma abertura lenta dizer de quem é a demora.
+            log::info!("janela e OpenGL em {} ms desde o início do processo", since_start());
             let rendering = fastframe_text::detect();
             // A janela pinta com a Inter (0 ms); as fontes do sistema para
             // CJK, árabe e afins (~105 ms de leitura, títulos como "蕾に雷")
@@ -180,7 +216,7 @@ fn main() -> eframe::Result<()> {
             cc.egui_ctx.set_fonts(fonts);
             let ctx = cc.egui_ctx.clone();
             let _ = std::thread::Builder::new().name("fontes".into()).spawn(move || {
-                let mut fonts = fastframe_fonts::FontSetup::default().definitions();
+                let mut fonts = font_memory::definitions();
                 fastframe_text::detect().apply_to(&mut fonts);
                 ctx.set_fonts(fonts);
                 ctx.request_repaint();

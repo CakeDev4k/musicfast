@@ -916,7 +916,7 @@ pub fn preview(ui: &egui::Ui, rect: Rect, skin: &Skin, image: &Image, now: &Now,
     let mut shown = Now { cover: now.cover, sound: now.sound };
     if skin.viz.is_some() && shown.sound.is_none_or(|(b, _)| b.iter().all(|v| *v < 0.01)) {
         shown.sound = Some((&demo.0, &demo.1));
-        ui.ctx().request_repaint_after(crate::viz::FRAME);
+        crate::viz::repaint_in(ui.ctx(), crate::viz::FRAME);
     }
     if skin.backdrop == Backdrop::Cover && shown.cover.is_none() {
         shown.cover = Some(Color32::from_rgb(150, 60, 110));
