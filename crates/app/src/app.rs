@@ -1239,20 +1239,23 @@ impl MusicApp {
             self.title_for = Some(title);
         }
         // A capa da atual vai para o disco, para os controles do Windows.
+        // Só conta como pedida quando há endereço: a semente do rádio chega
+        // sem capa (como sem artistas) e a fila a traz depois. Marcada antes,
+        // a primeira música nunca ganhava arquivo, e o Windows ficava com a
+        // capa da música anterior até a próxima faixa (BELIEVIN', 10/12).
         if let Some(track) = &current
             && self.art_for.as_deref() != Some(&track.video_id)
+            && let Some(url) = track.thumbs.url_for(544)
         {
             self.art_for = Some(track.video_id.clone());
             self.art = None;
-            if let Some(url) = track.thumbs.url_for(544) {
-                let path = self.paths.art.join(format!("{}.jpg", track.video_id));
-                if path.exists() {
-                    self.art = Some((track.video_id.clone(), path));
-                } else {
-                    // A faxina da pasta (ler e apagar arquivos) vai junto
-                    // com o download, fora da thread da janela.
-                    self.jobs.art(track.video_id.clone(), url, path);
-                }
+            let path = self.paths.art.join(format!("{}.jpg", track.video_id));
+            if path.exists() {
+                self.art = Some((track.video_id.clone(), path));
+            } else {
+                // A faxina da pasta (ler e apagar arquivos) vai junto
+                // com o download, fora da thread da janela.
+                self.jobs.art(track.video_id.clone(), url, path);
             }
         }
     }
