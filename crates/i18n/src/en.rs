@@ -195,7 +195,7 @@ pub static STRINGS: Strings = Strings {
     sign_in_in_window: "Sign in to your account in the Google window.",
     signed_out: "You signed out.",
     storage: "Storage and cache",
-    storage_hint: "Recently played songs are kept (up to 300 MB) so they start instantly. The cache is capped and cleans itself up.",
+    storage_hint: "Recently played songs are kept (up to 1 GB) so they start instantly. The cache is capped and cleans itself up.",
     storage_songs: "Recently played songs",
     storage_lyrics: "Lyrics",
     storage_covers: "Covers",

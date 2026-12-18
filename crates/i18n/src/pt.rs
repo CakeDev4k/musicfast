@@ -195,7 +195,7 @@ pub static STRINGS: Strings = Strings {
     sign_in_in_window: "Entre na sua conta na janela do Google.",
     signed_out: "Você saiu da conta.",
     storage: "Armazenamento e cache",
-    storage_hint: "As últimas músicas tocadas ficam guardadas (até 300 MB) para recomeçarem na hora. O cache tem teto e se limpa sozinho.",
+    storage_hint: "As últimas músicas tocadas ficam guardadas (até 1 GB) para recomeçarem na hora. O cache tem teto e se limpa sozinho.",
     storage_songs: "Músicas tocadas recentemente",
     storage_lyrics: "Letras",
     storage_covers: "Capas",

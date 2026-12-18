@@ -90,7 +90,7 @@ pub fn sidebar(ui: &mut Ui, cx: &mut Cx, view: &View, mini: bool) {
             let font = if selected { theme::semibold(15.0) } else { theme::medium(15.0) };
             ui.painter().text(pos2(item.left() + 52.0, item.center().y), Align2::LEFT_CENTER, label, font, theme::TEXT);
         }
-        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() && *view != target {
+        if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
             cx.act(Action::Open(target));
         }
     }
@@ -165,7 +165,7 @@ pub fn sidebar(ui: &mut Ui, cx: &mut Cx, view: &View, mini: bool) {
             ui.painter().galley(pos2(item.left() + 12.0, item.center().y - 17.0), title, theme::TEXT);
             let sub = kit::one_line(ui, subtitle, theme::regular(12.0), theme::TEXT_DIM, w);
             ui.painter().galley(pos2(item.left() + 12.0, item.center().y + 2.0), sub, theme::TEXT_DIM);
-            if response.on_hover_cursor(CursorIcon::PointingHand).clicked() && !selected {
+            if response.on_hover_cursor(CursorIcon::PointingHand).clicked() {
                 cx.act(Action::Open(View::browse(id, None)));
             }
         }
@@ -678,4 +678,41 @@ pub fn filters(ui: &mut Ui, cx: &mut Cx, query: &str, current: SearchFilter) {
             }
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use egui::{Event, Modifiers, PointerButton, RawInput};
+
+    /// Com o "Tocando agora" aberto, a página marcada na coluna está
+    /// escondida atrás dele: clicar nela tem de pedi-la (`App::open` recolhe
+    /// o player). Antes o clique na marcada era ignorado.
+    #[test]
+    fn the_selected_page_still_answers_a_click() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(fastframe_fonts::FontSetup::default().system_fallbacks(false).definitions());
+        let dir = std::env::temp_dir().join("musicfast-teste-capas");
+        let mut covers = crate::covers::Covers::new(&ctx, std::sync::Arc::new(reqwest::blocking::Client::new()), dir);
+        let me = super::super::Me::default();
+        let style = crate::look::LyricsStyle::default();
+        let mut opened = Vec::new();
+        // O meio de "Início": 12 + 40 (menu) + 16 de folgas, e meia linha.
+        let pos = pos2(100.0, 95.0);
+        let button = |pressed| Event::PointerButton { pos, button: PointerButton::Primary, pressed, modifiers: Modifiers::NONE };
+        for (i, events) in [vec![], vec![Event::PointerMoved(pos)], vec![button(true)], vec![button(false)]].into_iter().enumerate() {
+            let input = RawInput { screen_rect: Some(Rect::from_min_size(pos2(0.0, 0.0), vec2(230.0, 700.0))), time: Some(i as f64 / 60.0), events, ..RawInput::default() };
+            let mut actions = Vec::new();
+            let mut output = ctx.run_ui(input, |ui| {
+                egui::CentralPanel::default().frame(egui::Frame::NONE).show(ui, |ui| {
+                    let mut cx = Cx { covers: &mut covers, actions: &mut actions, me: &me, language: None, latency: 0.0, translate_lyrics: false, lyrics_style: &style, current: None, playing: true, offline: None };
+                    sidebar(ui, &mut cx, &View::Home, false);
+                });
+            });
+            // Sem GPU, as texturas não sobem para lugar nenhum.
+            output.textures_delta.clear();
+            opened.extend(actions.into_iter().filter_map(|a| if let Action::Open(v) = a { Some(v) } else { None }));
+        }
+        assert!(opened == [View::Home], "{} páginas pedidas", opened.len());
+    }
 }

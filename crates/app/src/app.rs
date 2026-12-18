@@ -215,7 +215,7 @@ impl MusicApp {
             bin: paths.bin.clone(),
             cookies: paths.root.join("tmp"),
         };
-        let offline = Offline::open(folders, saved.downloads_dir.clone(), Arc::new(move || offline_waker.request_repaint()));
+        let offline = Offline::open(folders, client.clone(), saved.downloads_dir.clone(), Arc::new(move || offline_waker.request_repaint()));
         let player = Player::start(
             Config {
                 bin_dir: paths.bin.clone(),
@@ -379,6 +379,9 @@ impl MusicApp {
     }
 
     fn open(&mut self, view: View) {
+        // O "Tocando agora" cobre a página: quem pede uma quer vê-la, mesmo
+        // que seja a que já estava atrás dele.
+        self.expanded = false;
         if let View::Search { query, .. } = &view {
             self.search.text = query.clone();
             // Uma busca refeita traz o resultado de agora.
@@ -403,6 +406,7 @@ impl MusicApp {
 
     fn go(&mut self, to: usize) {
         if to < self.history.len() && to != self.at {
+            self.expanded = false;
             self.at = to;
             let view = self.view().clone();
             if let View::Search { query, .. } = &view {
@@ -415,6 +419,8 @@ impl MusicApp {
     fn apply(&mut self, ctx: &egui::Context, action: Action) {
         match action {
             Action::Open(view) => self.open(view),
+            // Com o player aberto, voltar é voltar à página atrás dele.
+            Action::Back if self.expanded => self.expanded = false,
             Action::Back => self.go(self.at.saturating_sub(1)),
             Action::Forward => self.go(self.at + 1),
             Action::Reload => {
@@ -474,7 +480,8 @@ impl MusicApp {
             }
             Action::LoadLibrary(tab) => self.ensure_loaded(&View::Library(tab)),
             Action::ToggleSide(which) => {
-                self.side = if self.side == Some(which) { None } else { Some(which) };
+                // Com o player aberto a coluna está escondida: o botão a mostra.
+                self.side = if self.side == Some(which) && !self.expanded { None } else { Some(which) };
                 self.expanded = false;
             }
             Action::Expand(on) => self.expanded = on && self.snap.current().is_some(),
@@ -1239,20 +1246,23 @@ impl MusicApp {
             self.title_for = Some(title);
         }
         // A capa da atual vai para o disco, para os controles do Windows.
+        // Só conta como pedida quando há endereço: a semente do rádio chega
+        // sem capa (como sem artistas) e a fila a traz depois. Marcada antes,
+        // a primeira música nunca ganhava arquivo, e o Windows ficava com a
+        // capa da música anterior até a próxima faixa (BELIEVIN', 10/12).
         if let Some(track) = &current
             && self.art_for.as_deref() != Some(&track.video_id)
+            && let Some(url) = track.thumbs.url_for(544)
         {
             self.art_for = Some(track.video_id.clone());
             self.art = None;
-            if let Some(url) = track.thumbs.url_for(544) {
-                let path = self.paths.art.join(format!("{}.jpg", track.video_id));
-                if path.exists() {
-                    self.art = Some((track.video_id.clone(), path));
-                } else {
-                    // A faxina da pasta (ler e apagar arquivos) vai junto
-                    // com o download, fora da thread da janela.
-                    self.jobs.art(track.video_id.clone(), url, path);
-                }
+            let path = self.paths.art.join(format!("{}.jpg", track.video_id));
+            if path.exists() {
+                self.art = Some((track.video_id.clone(), path));
+            } else {
+                // A faxina da pasta (ler e apagar arquivos) vai junto
+                // com o download, fora da thread da janela.
+                self.jobs.art(track.video_id.clone(), url, path);
             }
         }
     }
@@ -1340,7 +1350,9 @@ impl MusicApp {
             playback,
             track,
             position: Duration::from_secs_f64(position.max(0.0)),
-            volume: Some(snap.volume as f64),
+            // Os controles do sistema conhecem só 0–1: o reforço aparece
+            // lá como o máximo.
+            volume: Some(snap.volume.min(1.0) as f64),
             shuffle: Some(snap.shuffle),
             repeat: Some(match snap.repeat {
                 Repeat::Off => np::Repeat::Off,
@@ -1662,7 +1674,7 @@ impl MusicApp {
             }
             let volume = self.snap.volume;
             if i.consume_key(Modifiers::COMMAND, Key::ArrowUp) {
-                actions.push(Action::Cmd(Command::SetVolume((volume + 0.05).min(1.0))));
+                actions.push(Action::Cmd(Command::SetVolume((volume + 0.05).min(musicfast_player::MAX_VOLUME))));
             }
             if i.consume_key(Modifiers::COMMAND, Key::ArrowDown) {
                 actions.push(Action::Cmd(Command::SetVolume((volume - 0.05).max(0.0))));
@@ -1954,7 +1966,7 @@ impl eframe::App for MusicApp {
         if viz_on {
             self.analyzer.update(&self.player, ctx.input(|i| i.time));
             if self.snap.status == Status::Playing || self.analyzer.moving() {
-                ctx.request_repaint_after(crate::viz::FRAME);
+                crate::viz::repaint_in(&ctx, crate::viz::FRAME);
             }
         }
         crate::look::ensure_lyrics_fonts(&ctx, &self.look.lyrics, &mut self.lyrics_fonts);
@@ -1987,11 +1999,13 @@ impl eframe::App for MusicApp {
         let view = self.view().clone();
         let current = self.snap.current().map(|t| t.video_id.clone());
         let playing = self.snap.status == Status::Playing;
-        let (can_back, can_forward) = (self.at > 0, self.at + 1 < self.history.len());
         if self.expanded && self.snap.current().is_none() {
             self.expanded = false;
         }
         let expanded = self.expanded;
+        let (can_back, can_forward) = (self.at > 0 || expanded, self.at + 1 < self.history.len());
+        // Com o player aberto, a fila e a letra já estão nas abas dele.
+        let side = self.side.filter(|_| !expanded);
         // O fundo do site: um degradê escuro atrás da janela inteira, e a
         // coluna, a barra de cima e a página transparentes por cima dele.
         // Com o player aberto o degradê some para o preto, como no site.
@@ -2036,9 +2050,9 @@ impl eframe::App for MusicApp {
                     crate::look::paint(ui, ui.max_rect(), skin, self.backdrops.get(surface), &now, surface.base());
                 }
                 if panels {
-                    bar::show_panels(ui, &mut cx, &self.snap, position, self.side, expanded, &mut self.bar);
+                    bar::show_panels(ui, &mut cx, &self.snap, position, side, expanded, &mut self.bar);
                 } else {
-                    bar::show(ui, &mut cx, &self.snap, position, self.side, expanded, &mut self.bar);
+                    bar::show(ui, &mut cx, &self.snap, position, side, expanded, &mut self.bar);
                 }
             });
         // Aberta, a coluna se ajusta arrastando a borda direita; recolhida, é
@@ -2076,8 +2090,7 @@ impl eframe::App for MusicApp {
         if !mini && !panels {
             self.sidebar_width = nav::sidebar_width(shown.response.rect.width());
         }
-        // Com o player aberto, a fila e a letra já estão nas abas dele.
-        if let Some(which) = self.side.filter(|_| !expanded) {
+        if let Some(which) = side {
             egui::Panel::right("lado")
                 .default_size(360.0)
                 .size_range(280.0..=520.0)
@@ -2106,7 +2119,7 @@ impl eframe::App for MusicApp {
                     }
                 });
         }
-        let side_shown = self.side.is_some() && !expanded;
+        let side_shown = side.is_some();
         let central = if panels {
             crate::ui::panels::frame(egui::Margin { left: gap / 2, right: if side_shown { gap / 2 } else { gap }, top: 0, bottom: 0 })
         } else {

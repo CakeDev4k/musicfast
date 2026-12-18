@@ -6,7 +6,7 @@
 
 use egui::{Align2, Color32, CornerRadius, CursorIcon, Id, Pos2, Rect, Sense, Shape, Stroke, Ui, pos2, vec2};
 use musicfast_i18n::t;
-use musicfast_player::{Command, Repeat, Snapshot, Status};
+use musicfast_player::{Command, MAX_VOLUME, Repeat, Snapshot, Status};
 use musicfast_ytm::LikeStatus;
 
 use super::icons;
@@ -666,6 +666,34 @@ fn menu_row(ui: &mut Ui, icon: icons::Icon, text: &str) -> bool {
     clicked
 }
 
+/// Onde fica o 100% na barrinha do volume. Os dois terços da esquerda são o
+/// 0–100% de sempre, com a mesma precisão de antes para o uso normal; o terço
+/// da direita é o reforço até `MAX_VOLUME`, pintado com o vermelho do app para
+/// não parecer o mesmo volume.
+const FULL_AT: f32 = 2.0 / 3.0;
+/// A distância (em pontos) em que arrastar perto do 100% gruda nele: sair do
+/// reforço é voltar exatamente ao áudio como o YouTube manda.
+const FULL_SNAP: f32 = 4.0;
+
+fn volume_to_fraction(volume: f32) -> f32 {
+    if volume <= 1.0 {
+        volume.max(0.0) * FULL_AT
+    } else {
+        FULL_AT + (volume.min(MAX_VOLUME) - 1.0) / (MAX_VOLUME - 1.0) * (1.0 - FULL_AT)
+    }
+}
+
+fn fraction_to_volume(fraction: f32, width: f32) -> f32 {
+    let f = fraction.clamp(0.0, 1.0);
+    if ((f - FULL_AT) * width).abs() <= FULL_SNAP {
+        1.0
+    } else if f <= FULL_AT {
+        f / FULL_AT
+    } else {
+        1.0 + (f - FULL_AT) / (1.0 - FULL_AT) * (MAX_VOLUME - 1.0)
+    }
+}
+
 /// O ícone do volume; com o mouse em cima (ou arrastando), a barrinha abre
 /// à esquerda dele. Clicar no ícone emudece. `fixed`: a barrinha fica sempre
 /// à vista, à direita do ícone (os painéis).
@@ -685,17 +713,23 @@ fn volume(ui: &mut Ui, cx: &mut Cx, icon_at: Pos2, snap: &Snapshot, state: &mut 
         if let Some(p) = resp.interact_pointer_pos()
             && (resp.dragged() || resp.clicked() || resp.is_pointer_button_down_on())
         {
-            volume = ((p.x - slider.left()) / slider.width()).clamp(0.0, 1.0);
+            volume = fraction_to_volume((p.x - slider.left()) / slider.width(), slider.width());
             if (volume - snap.volume).abs() > 0.001 {
                 cx.act(Action::Cmd(Command::SetVolume(volume)));
             }
         }
         let track = Rect::from_center_size(slider.center(), vec2(slider.width(), 4.0));
         ui.painter().rect_filled(track, CornerRadius::same(2), Color32::from_white_alpha(40));
-        let fill_x = track.left() + track.width() * volume;
-        ui.painter().rect_filled(Rect::from_min_max(track.min, pos2(fill_x, track.bottom())), CornerRadius::same(2), theme::TEXT);
+        let fill_x = track.left() + track.width() * volume_to_fraction(volume);
+        let full_x = track.left() + track.width() * FULL_AT;
+        ui.painter().rect_filled(Rect::from_min_max(track.min, pos2(fill_x.min(full_x), track.bottom())), CornerRadius::same(2), theme::TEXT);
+        if fill_x > full_x {
+            ui.painter().rect_filled(Rect::from_min_max(pos2(full_x, track.top()), pos2(fill_x, track.bottom())), CornerRadius::same(2), theme::ACCENT);
+        }
+        // A marca do 100%: onde o reforço começa.
+        ui.painter().rect_filled(Rect::from_center_size(pos2(full_x, track.center().y), vec2(2.0, 10.0)), CornerRadius::same(1), Color32::from_white_alpha(110));
         if !fixed || ui.rect_contains_pointer(slider) {
-            ui.painter().circle_filled(pos2(fill_x, icon_at.y), 6.0, theme::TEXT);
+            ui.painter().circle_filled(pos2(fill_x, icon_at.y), 6.0, if volume > 1.0 { theme::ACCENT } else { theme::TEXT });
         }
     }
 
@@ -720,5 +754,29 @@ fn volume(ui: &mut Ui, cx: &mut Cx, icon_at: Pos2, snap: &Snapshot, state: &mut 
     if !fixed && open != was_open {
         ui.ctx().data_mut(|d| d.insert_temp(open_id, open));
         ui.ctx().request_repaint();
+    }
+}
+
+#[cfg(test)]
+mod volume_tests {
+    use super::{FULL_AT, MAX_VOLUME, fraction_to_volume, volume_to_fraction};
+
+    #[test]
+    fn a_barrinha_vai_e_volta_no_mesmo_lugar() {
+        for v in [0.0, 0.25, 0.7, 1.0, 1.3, 1.75, MAX_VOLUME] {
+            let back = fraction_to_volume(volume_to_fraction(v), 96.0);
+            assert!((back - v).abs() < 1e-4, "{v} voltou {back}");
+        }
+        assert_eq!(volume_to_fraction(MAX_VOLUME), 1.0);
+        assert_eq!(volume_to_fraction(1.0), FULL_AT);
+    }
+
+    #[test]
+    fn perto_do_100_gruda_no_100() {
+        let w = 96.0;
+        assert_eq!(fraction_to_volume(FULL_AT + 3.0 / w, w), 1.0);
+        assert_eq!(fraction_to_volume(FULL_AT - 3.0 / w, w), 1.0);
+        assert!(fraction_to_volume(FULL_AT + 6.0 / w, w) > 1.0);
+        assert_eq!(fraction_to_volume(1.5, w), MAX_VOLUME);
     }
 }

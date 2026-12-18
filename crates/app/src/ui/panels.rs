@@ -71,7 +71,7 @@ pub fn top(ui: &mut Ui, cx: &mut Cx, view: &View, search: &mut SearchBox, can_ba
     let at_home = *view == View::Home;
     let icon = Rect::from_center_size(home.center(), vec2(24.0, 24.0));
     icons::paint(ui.painter(), icon, icons::HOUSE, if at_home { theme::TEXT } else { theme::TEXT_DIM });
-    if response.on_hover_text(t().home).clicked() && !at_home {
+    if response.on_hover_text(t().home).clicked() {
         cx.act(Action::Open(View::Home));
     }
 
@@ -273,7 +273,7 @@ fn library_row(ui: &mut Ui, cx: &mut Cx, entry: Entry, view: &View, mini: bool) 
     }
     let response = response.on_hover_cursor(CursorIcon::PointingHand);
     let response = if mini { response.on_hover_text(entry.title()) } else { response };
-    if response.clicked() && !selected {
+    if response.clicked() {
         cx.act(Action::Open(target));
     }
 }
